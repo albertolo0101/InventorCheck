@@ -1,0 +1,25 @@
+# ---- Autodesk Inventor working files -------------------------------
+# Never commit student work or Inventor scratch data to this repo.
+OldVersions/
+*.ipt
+*.iam
+*.idw
+*.dwg
+*.ipn
+*.ipj
+*.lck
+*.bak
+*.~*
+*.dwl
+*.dwl2
+
+# ---- Generated reports ---------------------------------------------
+InventorCompare_*.html
+reports/
+
+# ---- Editors / OS ---------------------------------------------------
+.vs/
+*.suo
+Thumbs.db
+desktop.ini
+.DS_Store

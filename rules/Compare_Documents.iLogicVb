@@ -1,0 +1,548 @@
+'=====================================================================
+' Rule:  Compare_Documents
+'
+' Select 2 or more Inventor files (.ipt / .iam), fingerprint each one
+' (metadata, geometry, sketches, features, parameters) and write an
+' HTML report that ranks every pair by how likely one is a copy of
+' the other.
+'
+' Save this as an EXTERNAL rule so it can be launched from any
+' document, or from an empty Inventor session.
+'=====================================================================
+
+Sub Main()
+
+    '------------------------------ OPTIONS ---------------------------
+    Dim DIGITS       As Integer = 4      ' rounding for lengths / dimensions (cm, database units)
+    Dim OPEN_REPORT  As Boolean = True   ' open the HTML report when finished
+    Dim MIN_SCORE    As Integer = 1      ' only list pairs scoring at least this
+    '------------------------------------------------------------------
+
+    Dim ofd As New System.Windows.Forms.OpenFileDialog
+    ofd.Title = "Select two or more documents to compare"
+    ofd.Filter = "Inventor files (*.ipt;*.iam)|*.ipt;*.iam|Parts (*.ipt)|*.ipt|Assemblies (*.iam)|*.iam"
+    ofd.Multiselect = True
+
+    If ofd.ShowDialog() <> System.Windows.Forms.DialogResult.OK Then Return
+
+    Dim files() As String = ofd.FileNames
+    If files.Length < 2 Then
+        MessageBox.Show("Select at least two files.", "Compare documents", _
+                        MessageBoxButtons.OK, MessageBoxIcon.Exclamation)
+        Return
+    End If
+
+    Dim names As New System.Collections.Generic.List(Of String)
+    Dim metas As New System.Collections.Generic.List(Of System.Collections.Generic.Dictionary(Of String, String))
+    Dim sigs  As New System.Collections.Generic.List(Of System.Collections.Generic.List(Of String))
+
+    Dim silentWas As Boolean = ThisApplication.SilentOperation
+    ThisApplication.SilentOperation = True
+
+    Try
+        For Each f As String In files
+
+            Dim oDoc As Document = FindOpenDoc(f)
+            Dim weOpened As Boolean = False
+
+            If oDoc Is Nothing Then
+                Try
+                    oDoc = ThisApplication.Documents.Open(f, False)   ' open invisible
+                    weOpened = True
+                Catch ex As Exception
+                    oDoc = Nothing
+                End Try
+            End If
+
+            If oDoc Is Nothing Then
+                names.Add(System.IO.Path.GetFileName(f))
+                Dim m0 As New System.Collections.Generic.Dictionary(Of String, String)
+                m0("File") = f
+                m0("Error") = "could not be opened"
+                metas.Add(m0)
+                sigs.Add(New System.Collections.Generic.List(Of String))
+                Continue For
+            End If
+
+            Dim m As New System.Collections.Generic.Dictionary(Of String, String)
+            Dim s As New System.Collections.Generic.List(Of String)
+
+            Fingerprint(oDoc, f, m, s, DIGITS)
+
+            names.Add(System.IO.Path.GetFileName(f))
+            metas.Add(m)
+            sigs.Add(s)
+
+            If weOpened Then
+                Try
+                    oDoc.Close(True)          ' skip save
+                Catch
+                End Try
+            End If
+        Next
+    Finally
+        ThisApplication.SilentOperation = silentWas
+    End Try
+
+    '------------------------- build the report -----------------------
+    Dim reportPath As String = System.IO.Path.Combine(System.IO.Path.GetTempPath(), _
+                     "InventorCompare_" & DateTime.Now.ToString("yyyyMMdd_HHmmss") & ".html")
+
+    WriteReport(reportPath, names, metas, sigs, MIN_SCORE)
+
+    If OPEN_REPORT Then
+        Try
+            System.Diagnostics.Process.Start(reportPath)
+        Catch
+        End Try
+    End If
+
+    MessageBox.Show(files.Length & " documents compared." & vbCrLf & vbCrLf & _
+                    "Report:" & vbCrLf & reportPath, "Compare documents", _
+                    MessageBoxButtons.OK, MessageBoxIcon.Information)
+
+End Sub
+
+
+'=====================================================================
+' Finds an already open document by path, so we never close the user's
+' own work.
+'=====================================================================
+Function FindOpenDoc(path As String) As Document
+    For Each d As Document In ThisApplication.Documents
+        Try
+            If String.Compare(d.FullFileName, path, True) = 0 Then Return d
+        Catch
+        End Try
+    Next
+    Return Nothing
+End Function
+
+
+'=====================================================================
+' Reads one property, "" if it does not exist.
+'=====================================================================
+Function GetProp(oDoc As Document, setName As String, propName As String) As String
+    Try
+        Dim v As Object = oDoc.PropertySets.Item(setName).Item(propName).Value
+        If v Is Nothing Then Return ""
+        Return CStr(v).Trim()
+    Catch
+        Return ""
+    End Try
+End Function
+
+
+'=====================================================================
+' Extracts everything we compare from a single document.
+'=====================================================================
+Sub Fingerprint(oDoc As Document, path As String, _
+                m As System.Collections.Generic.Dictionary(Of String, String), _
+                sigs As System.Collections.Generic.List(Of String), digits As Integer)
+
+    m("File") = path
+
+    '-------- identity / metadata --------
+    Try
+        m("InternalName") = oDoc.InternalName
+    Catch
+        m("InternalName") = ""
+    End Try
+
+    m("Author")   = GetProp(oDoc, "Inventor Summary Information", "Author")
+    m("Title")    = GetProp(oDoc, "Inventor Summary Information", "Title")
+    m("Keywords") = GetProp(oDoc, "Inventor Summary Information", "Keywords")
+    m("Comments") = GetProp(oDoc, "Inventor Summary Information", "Comments")
+    m("Revision") = GetProp(oDoc, "Inventor Summary Information", "Revision Number")
+    m("Company")  = GetProp(oDoc, "Inventor Document Summary Information", "Company")
+    m("Created")  = GetProp(oDoc, "Design Tracking Properties", "Creation Time")
+    m("Designer") = GetProp(oDoc, "Design Tracking Properties", "Designer")
+    m("Engineer") = GetProp(oDoc, "Design Tracking Properties", "Engineer")
+    m("PartNo")   = GetProp(oDoc, "Design Tracking Properties", "Part Number")
+
+    Try
+        m("Modified") = CStr(System.IO.File.GetLastWriteTime(path))
+    Catch
+        m("Modified") = ""
+    End Try
+
+    '-------- component definition --------
+    Dim oDef As Object = Nothing
+    If oDoc.DocumentType = DocumentTypeEnum.kPartDocumentObject Then
+        oDef = CType(oDoc, PartDocument).ComponentDefinition
+    ElseIf oDoc.DocumentType = DocumentTypeEnum.kAssemblyDocumentObject Then
+        oDef = CType(oDoc, AssemblyDocument).ComponentDefinition
+    Else
+        m("Error") = "unsupported document type"
+        Return
+    End If
+
+    '-------- geometry --------
+    Try
+        m("Volume") = Math.Round(oDef.MassProperties.Volume, 6).ToString("F6")
+    Catch
+        m("Volume") = ""
+    End Try
+    Try
+        m("Area") = Math.Round(oDef.MassProperties.Area, 6).ToString("F6")
+    Catch
+        m("Area") = ""
+    End Try
+    Try
+        Dim rb As Object = oDef.RangeBox
+        m("BBox") = Math.Round(rb.MaxPoint.X - rb.MinPoint.X, 4).ToString("F4") & " x " & _
+                    Math.Round(rb.MaxPoint.Y - rb.MinPoint.Y, 4).ToString("F4") & " x " & _
+                    Math.Round(rb.MaxPoint.Z - rb.MinPoint.Z, 4).ToString("F4")
+    Catch
+        m("BBox") = ""
+    End Try
+
+    '-------- features --------
+    Dim featSig As New System.Text.StringBuilder
+    Dim featNames As New System.Text.StringBuilder
+    Dim nFeat As Integer = 0
+    Try
+        For Each oFeat As Object In oDef.Features
+            nFeat += 1
+            Try
+                featSig.Append(CStr(CInt(oFeat.Type)) & ".")
+                featNames.Append(oFeat.Name & "; ")
+            Catch
+            End Try
+        Next
+    Catch
+    End Try
+    m("Features") = CStr(nFeat)
+    m("FeatureSig") = featSig.ToString()
+    m("FeatureNames") = featNames.ToString()
+
+    '-------- parameters --------
+    Dim parVals As New System.Collections.Generic.List(Of String)
+    Try
+        For Each oPar As Object In oDoc.ComponentDefinition.Parameters.ModelParameters
+            Try
+                parVals.Add(Math.Round(CDbl(oPar.Value), digits).ToString("F4"))
+            Catch
+            End Try
+        Next
+    Catch
+    End Try
+    parVals.Sort()
+    m("ParamCount") = CStr(parVals.Count)
+    m("ParamSig") = String.Join(",", parVals.ToArray())
+
+    '-------- sketches --------
+    Dim nSk As Integer = 0
+    Try
+        For Each oSk As PlanarSketch In oDef.Sketches
+            nSk += 1
+            sigs.Add(SketchSignature(oSk, digits))
+        Next
+    Catch
+    End Try
+    m("Sketches") = CStr(nSk)
+
+End Sub
+
+
+'=====================================================================
+' Builds a fingerprint string for one sketch.
+' Independent of names and of the order things were drawn in.
+'=====================================================================
+Function SketchSignature(oSk As Object, digits As Integer) As String
+
+    Dim nLines As Integer = 0, nCircles As Integer = 0, nArcs As Integer = 0
+    Dim nSplines As Integer = 0, nPoints As Integer = 0, nEllipses As Integer = 0
+    Dim nGeom As Integer = 0, nDims As Integer = 0
+
+    Try : nLines    = oSk.SketchLines.Count       : Catch : End Try
+    Try : nCircles  = oSk.SketchCircles.Count     : Catch : End Try
+    Try : nArcs     = oSk.SketchArcs.Count        : Catch : End Try
+    Try : nSplines  = oSk.SketchSplines.Count     : Catch : End Try
+    Try : nPoints   = oSk.SketchPoints.Count      : Catch : End Try
+    Try : nEllipses = oSk.SketchEllipses.Count    : Catch : End Try
+    Try : nGeom     = oSk.GeometricConstraints.Count : Catch : End Try
+    Try : nDims     = oSk.DimensionConstraints.Count : Catch : End Try
+
+    ' total length of all straight segments
+    Dim totLen As Double = 0
+    Try
+        For Each oLn As Object In oSk.SketchLines
+            Try
+                Dim p1 As Object = oLn.StartSketchPoint.Geometry
+                Dim p2 As Object = oLn.EndSketchPoint.Geometry
+                totLen += Math.Sqrt((p2.X - p1.X) ^ 2 + (p2.Y - p1.Y) ^ 2)
+            Catch
+            End Try
+        Next
+    Catch
+    End Try
+
+    ' sorted radii
+    Dim radii As New System.Collections.Generic.List(Of String)
+    Try
+        For Each oC As Object In oSk.SketchCircles
+            Try : radii.Add(Math.Round(CDbl(oC.Radius), digits).ToString("F4")) : Catch : End Try
+        Next
+    Catch
+    End Try
+    Try
+        For Each oA As Object In oSk.SketchArcs
+            Try : radii.Add(Math.Round(CDbl(oA.Radius), digits).ToString("F4")) : Catch : End Try
+        Next
+    Catch
+    End Try
+    radii.Sort()
+
+    ' sorted dimension values
+    Dim dims As New System.Collections.Generic.List(Of String)
+    Try
+        For Each oD As Object In oSk.DimensionConstraints
+            Try : dims.Add(Math.Round(CDbl(oD.Parameter.Value), digits).ToString("F4")) : Catch : End Try
+        Next
+    Catch
+    End Try
+    dims.Sort()
+
+    Return "L" & nLines & " C" & nCircles & " A" & nArcs & " S" & nSplines & _
+           " P" & nPoints & " E" & nEllipses & " G" & nGeom & " D" & nDims & _
+           " | len=" & Math.Round(totLen, digits).ToString("F4") & _
+           " | r=" & String.Join(",", radii.ToArray()) & _
+           " | d=" & String.Join(",", dims.ToArray())
+
+End Function
+
+
+'=====================================================================
+' Scores one pair. Returns 0-100 and fills "reasons".
+'=====================================================================
+Function ScorePair(a As System.Collections.Generic.Dictionary(Of String, String), _
+                   b As System.Collections.Generic.Dictionary(Of String, String), _
+                   sa As System.Collections.Generic.List(Of String), _
+                   sb As System.Collections.Generic.List(Of String), _
+                   reasons As System.Collections.Generic.List(Of String), _
+                   ByRef matchedSketches As Integer) As Integer
+
+    Dim score As Integer = 0
+    matchedSketches = 0
+
+    ' ---- hard identity evidence ----
+    If Same(a, b, "InternalName") Then
+        score += 100
+        reasons.Add("SAME INTERNAL DOCUMENT ID - one file is a copy of the other")
+    End If
+
+    If Same(a, b, "Created") Then
+        score += 55
+        reasons.Add("identical creation timestamp (" & a("Created") & ")")
+    End If
+
+    If Same(a, b, "Author") Then
+        score += 12
+        reasons.Add("same Author (" & a("Author") & ")")
+    End If
+    If Same(a, b, "Designer") Then
+        score += 10
+        reasons.Add("same Designer (" & a("Designer") & ")")
+    End If
+    If Same(a, b, "Company") Then
+        score += 3
+        reasons.Add("same Company")
+    End If
+    If Same(a, b, "PartNo") Then
+        score += 3
+        reasons.Add("same Part Number")
+    End If
+
+    ' ---- process evidence ----
+    If Same(a, b, "FeatureSig") Then
+        score += 15
+        reasons.Add("identical feature type sequence (" & a("Features") & " features)")
+    End If
+    If Same(a, b, "ParamSig") AndAlso a("ParamCount") <> "0" Then
+        score += 10
+        reasons.Add("identical parameter values (" & a("ParamCount") & " parameters)")
+    End If
+
+    ' ---- sketch fingerprints ----
+    Dim pool As New System.Collections.Generic.List(Of String)
+    pool.AddRange(sb)
+    For Each s As String In sa
+        If pool.Contains(s) Then
+            pool.Remove(s)
+            matchedSketches += 1
+        End If
+    Next
+
+    Dim maxSk As Integer = Math.Max(sa.Count, sb.Count)
+    If maxSk > 0 AndAlso matchedSketches > 0 Then
+        Dim frac As Double = matchedSketches / maxSk
+        score += CInt(Math.Round(frac * 35))
+        reasons.Add(matchedSketches & " of " & maxSk & " sketch fingerprints identical")
+    End If
+
+    ' ---- geometry (weak on its own) ----
+    If Same(a, b, "Volume") Then
+        score += 8
+        reasons.Add("identical volume (expected if both model the same part)")
+    End If
+
+    If score > 100 Then score = 100
+    Return score
+
+End Function
+
+
+Function Same(a As System.Collections.Generic.Dictionary(Of String, String), _
+              b As System.Collections.Generic.Dictionary(Of String, String), _
+              key As String) As Boolean
+    If Not a.ContainsKey(key) Then Return False
+    If Not b.ContainsKey(key) Then Return False
+    If a(key) = "" Then Return False
+    Return (a(key) = b(key))
+End Function
+
+
+Function Esc(s As String) As String
+    If s Is Nothing Then Return ""
+    s = s.Replace("&", "&amp;")
+    s = s.Replace("<", "&lt;")
+    s = s.Replace(">", "&gt;")
+    Return s
+End Function
+
+
+'=====================================================================
+' Writes the HTML report.
+'=====================================================================
+Sub WriteReport(path As String, _
+                names As System.Collections.Generic.List(Of String), _
+                metas As System.Collections.Generic.List(Of System.Collections.Generic.Dictionary(Of String, String)), _
+                sigs As System.Collections.Generic.List(Of System.Collections.Generic.List(Of String)), _
+                minScore As Integer)
+
+    Dim h As New System.Text.StringBuilder
+
+    h.AppendLine("<html><head><meta charset='utf-8'><title>Inventor document comparison</title><style>")
+    h.AppendLine("body{font-family:Segoe UI,Arial,sans-serif;font-size:13px;margin:24px;color:#222}")
+    h.AppendLine("h1{font-size:20px} h2{font-size:16px;margin-top:28px;border-bottom:1px solid #ccc;padding-bottom:4px}")
+    h.AppendLine("table{border-collapse:collapse;width:100%;margin-top:8px}")
+    h.AppendLine("th,td{border:1px solid #ccc;padding:5px 7px;text-align:left;vertical-align:top}")
+    h.AppendLine("th{background:#eee}")
+    h.AppendLine("tr.red td{background:#ffd6d6} tr.amber td{background:#fff0cc} tr.ok td{background:#f4f4f4}")
+    h.AppendLine(".mono{font-family:Consolas,monospace;font-size:11px}")
+    h.AppendLine(".note{background:#f0f4ff;border-left:4px solid #4a6fd0;padding:10px 14px;margin-top:18px}")
+    h.AppendLine("</style></head><body>")
+
+    h.AppendLine("<h1>Inventor document comparison</h1>")
+    h.AppendLine("<p>" & names.Count & " documents &middot; generated " & Esc(CStr(DateTime.Now)) & "</p>")
+
+    '---------------- documents ----------------
+    h.AppendLine("<h2>1. Documents</h2><table><tr><th>#</th><th>File</th><th>Internal ID</th>" & _
+                 "<th>Author</th><th>Designer</th><th>Created</th><th>Volume</th>" & _
+                 "<th>Sketches</th><th>Features</th></tr>")
+    For i As Integer = 0 To names.Count - 1
+        Dim m As System.Collections.Generic.Dictionary(Of String, String) = metas(i)
+        h.Append("<tr><td>" & (i + 1) & "</td><td>" & Esc(names(i)) & "</td>")
+        h.Append("<td class='mono'>" & Esc(Val2(m, "InternalName")) & "</td>")
+        h.Append("<td>" & Esc(Val2(m, "Author")) & "</td>")
+        h.Append("<td>" & Esc(Val2(m, "Designer")) & "</td>")
+        h.Append("<td>" & Esc(Val2(m, "Created")) & "</td>")
+        h.Append("<td>" & Esc(Val2(m, "Volume")) & "</td>")
+        h.Append("<td>" & Esc(Val2(m, "Sketches")) & "</td>")
+        h.Append("<td>" & Esc(Val2(m, "Features")) & "</td></tr>")
+        h.AppendLine("")
+    Next
+    h.AppendLine("</table>")
+
+    '---------------- pairs ----------------
+    Dim keys As New System.Collections.Generic.List(Of String)
+    Dim reasonMap As New System.Collections.Generic.Dictionary(Of String, String)
+
+    For i As Integer = 0 To names.Count - 2
+        For j As Integer = i + 1 To names.Count - 1
+            Dim reasons As New System.Collections.Generic.List(Of String)
+            Dim matched As Integer = 0
+            Dim sc As Integer = ScorePair(metas(i), metas(j), sigs(i), sigs(j), reasons, matched)
+            If sc >= minScore Then
+                Dim k As String = sc.ToString("000") & "|" & i & "|" & j
+                keys.Add(k)
+                reasonMap(k) = String.Join("<br>", reasons.ToArray())
+            End If
+        Next
+    Next
+    keys.Sort()
+    keys.Reverse()
+
+    h.AppendLine("<h2>2. Pairs, most suspicious first</h2>")
+    If keys.Count = 0 Then
+        h.AppendLine("<p>No pair shared anything worth reporting.</p>")
+    Else
+        h.AppendLine("<table><tr><th>Score</th><th>Document A</th><th>Document B</th><th>Evidence</th></tr>")
+        For Each k As String In keys
+            Dim parts() As String = k.Split("|"c)
+            Dim sc As Integer = CInt(parts(0))
+            Dim i As Integer = CInt(parts(1))
+            Dim j As Integer = CInt(parts(2))
+            Dim cls As String = "ok"
+            If sc >= 80 Then
+                cls = "red"
+            ElseIf sc >= 45 Then
+                cls = "amber"
+            End If
+            h.AppendLine("<tr class='" & cls & "'><td><b>" & sc & "</b></td><td>" & Esc(names(i)) & _
+                         "</td><td>" & Esc(names(j)) & "</td><td>" & reasonMap(k) & "</td></tr>")
+        Next
+        h.AppendLine("</table>")
+    End If
+
+    '---------------- shared sketch fingerprints ----------------
+    h.AppendLine("<h2>3. Sketch fingerprints found in more than one document</h2>")
+    Dim seen As New System.Collections.Generic.Dictionary(Of String, String)
+    For i As Integer = 0 To names.Count - 1
+        For Each s As String In sigs(i)
+            If seen.ContainsKey(s) Then
+                If Not seen(s).Contains(names(i)) Then seen(s) = seen(s) & ", " & names(i)
+            Else
+                seen(s) = names(i)
+            End If
+        Next
+    Next
+
+    Dim anyShared As Boolean = False
+    h.AppendLine("<table><tr><th>Documents</th><th>Fingerprint</th></tr>")
+    For Each kv As System.Collections.Generic.KeyValuePair(Of String, String) In seen
+        If kv.Value.Contains(",") Then
+            anyShared = True
+            h.AppendLine("<tr><td>" & Esc(kv.Value) & "</td><td class='mono'>" & Esc(kv.Key) & "</td></tr>")
+        End If
+    Next
+    h.AppendLine("</table>")
+    If Not anyShared Then h.AppendLine("<p>None.</p>")
+
+    '---------------- how to read ----------------
+    h.AppendLine("<div class='note'><b>How to read this</b><br><br>")
+    h.AppendLine("<b>Internal ID</b> is the GUID Inventor stamps into a file when it is first created. ")
+    h.AppendLine("It survives copying, renaming and Save As. Two submissions sharing it is not a coincidence.<br><br>")
+    h.AppendLine("<b>Identical creation timestamp</b> means the same origin file, which can also be a legitimate ")
+    h.AppendLine("starter file or template handed out to the whole class. Check that before drawing conclusions.<br><br>")
+    h.AppendLine("<b>Identical volume, dimensions and sketch fingerprints</b> are expected when everyone models the ")
+    h.AppendLine("same part from the same drawing. On their own they mean nothing. They matter when combined with ")
+    h.AppendLine("metadata matches, or when the fingerprints include things the assignment did not dictate, such as ")
+    h.AppendLine("the same stray unconstrained geometry or the same odd construction lines.<br><br>")
+    h.AppendLine("<b>Feature type sequence</b> is the order of feature kinds in the tree. Two people solving the same ")
+    h.AppendLine("part independently often reach it in a different order, so a match here is meaningful even when the ")
+    h.AppendLine("result is identical.")
+    h.AppendLine("</div>")
+
+    h.AppendLine("</body></html>")
+
+    System.IO.File.WriteAllText(path, h.ToString())
+
+End Sub
+
+
+Function Val2(m As System.Collections.Generic.Dictionary(Of String, String), key As String) As String
+    If m.ContainsKey(key) Then Return m(key)
+    Return ""
+End Function

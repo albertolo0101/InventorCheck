@@ -1,0 +1,57 @@
+'=====================================================================
+' Rule:  <Rule_Name>
+' Goal:  <one line: what does this check and why does it matter>
+'
+' Applies to: <.ipt / .iam / .idw>
+' Author:     <your name>
+' Added:      <YYYY-MM>
+'
+' Save as an EXTERNAL rule (see README.md).
+'=====================================================================
+
+Sub Main()
+
+    '------------------------------ OPTIONS ---------------------------
+    ' Everything a colleague might want to tweak goes here, at the top,
+    ' with a comment. No magic numbers buried in the code.
+    Dim MAX_LINES As Integer = 40      ' max items listed in the dialog
+    '------------------------------------------------------------------
+
+    ' --- 1. get the document and refuse politely if it is the wrong kind
+    Dim oDoc As Document = ThisApplication.ActiveDocument
+
+    If oDoc Is Nothing Then
+        MessageBox.Show("There is no document to check.", "<Rule_Name>", _
+                        MessageBoxButtons.OK, MessageBoxIcon.Exclamation)
+        Return
+    End If
+
+    If oDoc.DocumentType <> DocumentTypeEnum.kPartDocumentObject Then
+        MessageBox.Show("This rule only runs on parts (.ipt).", "<Rule_Name>", _
+                        MessageBoxButtons.OK, MessageBoxIcon.Exclamation)
+        Return
+    End If
+
+    ' --- 2. collect findings (never stop on the first one)
+    Dim sb    As New System.Text.StringBuilder
+    Dim total As Integer = 0
+    Dim nBad  As Integer = 0
+
+    ' TODO: your check goes here.
+    ' Wrap anything that touches the Inventor API in Try / Catch: a single
+    ' odd document must not kill the run when grading a whole folder.
+
+    ' --- 3. report: say what was checked, not only what failed
+    Dim title As String = "<Rule_Name> - " & oDoc.DisplayName
+
+    If nBad = 0 Then
+        MessageBox.Show("Everything checks out." & vbCrLf & vbCrLf & _
+                        "Items evaluated : " & total, _
+                        title, MessageBoxButtons.OK, MessageBoxIcon.Information)
+    Else
+        MessageBox.Show(nBad & " of " & total & " items need attention:" & vbCrLf & vbCrLf & _
+                        sb.ToString(), _
+                        title, MessageBoxButtons.OK, MessageBoxIcon.Warning)
+    End If
+
+End Sub

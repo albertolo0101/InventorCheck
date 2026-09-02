@@ -1,0 +1,233 @@
+﻿'=====================================================================
+' Rule:  Fully_constrained
+' Goal:  Check every sketch in the document and report the ones that
+'        are NOT fully constrained.
+'
+' Works on parts (.ipt) and assemblies (.iam).
+' Paste into the iLogic rule editor, or save as an external rule.
+'=====================================================================
+
+Sub Main()
+
+    '------------------------------ OPTIONS ---------------------------
+    Dim CHECK_3D_SKETCHES     As Boolean = True    ' also evaluate 3D sketches
+    Dim CHECK_REFERENCED_DOCS As Boolean = False   ' assembly: also dive into every part / sub-assembly
+    Dim OFFER_SELECTION       As Boolean = True    ' offer to select the offenders in the browser
+    Dim MAX_LINES             As Integer = 40      ' max sketches listed in the dialog
+    '------------------------------------------------------------------
+
+    Dim oDoc As Document = ThisDoc.Document
+    ' If you save this as an external rule and want it to always act on
+    ' whatever document is on top, use this line instead:
+    ' Dim oDoc As Document = ThisApplication.ActiveDocument
+
+    If oDoc Is Nothing Then
+        MessageBox.Show("There is no document to check.", "Sketch check", _
+                        MessageBoxButtons.OK, MessageBoxIcon.Exclamation)
+        Return
+    End If
+
+    If oDoc.DocumentType <> DocumentTypeEnum.kPartDocumentObject AndAlso _
+       oDoc.DocumentType <> DocumentTypeEnum.kAssemblyDocumentObject Then
+        MessageBox.Show("This rule only runs on parts (.ipt) and assemblies (.iam).", _
+                        "Sketch check", MessageBoxButtons.OK, MessageBoxIcon.Exclamation)
+        Return
+    End If
+
+    Dim sb     As New System.Text.StringBuilder
+    Dim bad    As New System.Collections.ArrayList
+    Dim total  As Integer = 0
+    Dim nBad   As Integer = 0
+    Dim nEmpty As Integer = 0
+
+    CheckDocument(oDoc, "", sb, bad, total, nBad, nEmpty, CHECK_3D_SKETCHES, True, MAX_LINES)
+
+    If CHECK_REFERENCED_DOCS AndAlso oDoc.DocumentType = DocumentTypeEnum.kAssemblyDocumentObject Then
+        For Each oRef As Document In oDoc.AllReferencedDocuments
+            If InStr(oRef.FullFileName, "Content Center Files") > 0 Then Continue For
+            CheckDocument(oRef, _
+                          System.IO.Path.GetFileNameWithoutExtension(oRef.FullFileName) & " > ", _
+                          sb, bad, total, nBad, nEmpty, CHECK_3D_SKETCHES, False, MAX_LINES)
+        Next
+    End If
+
+    If nBad > MAX_LINES Then sb.AppendLine("   ... and " & (nBad - MAX_LINES) & " more")
+
+    Dim title As String = "Sketch constraint check - " & oDoc.DisplayName
+
+    '--------------------------- everything OK -------------------------
+    If nBad = 0 Then
+        MessageBox.Show("Every sketch is fully constrained." & vbCrLf & vbCrLf & _
+                        "Sketches evaluated : " & total & vbCrLf & _
+                        "Empty sketches skipped : " & nEmpty, _
+                        title, MessageBoxButtons.OK, MessageBoxIcon.Information)
+        Return
+    End If
+
+    '--------------------------- report --------------------------------
+    Dim msg As String = nBad & " of " & total & " sketches need attention:" & vbCrLf & vbCrLf & sb.ToString()
+    If nEmpty > 0 Then msg &= vbCrLf & "(" & nEmpty & " empty sketch(es) skipped)"
+
+    If OFFER_SELECTION AndAlso bad.Count > 0 Then
+        msg &= vbCrLf & vbCrLf & "Select them in the model browser?"
+        If MessageBox.Show(msg, title, MessageBoxButtons.YesNo, MessageBoxIcon.Warning) = DialogResult.Yes Then
+            Try
+                oDoc.SelectSet.Clear()
+                For Each o As Object In bad
+                    Try
+                        oDoc.SelectSet.Select(o)
+                    Catch
+                    End Try
+                Next
+            Catch
+            End Try
+        End If
+    Else
+        MessageBox.Show(msg, title, MessageBoxButtons.OK, MessageBoxIcon.Warning)
+    End If
+
+End Sub
+
+
+'=====================================================================
+' Walks one document: 2D sketches first, then 3D sketches.
+'=====================================================================
+Sub CheckDocument(oDoc As Document, prefix As String, sb As System.Text.StringBuilder, _
+                  bad As System.Collections.ArrayList, ByRef total As Integer, _
+                  ByRef nBad As Integer, ByRef nEmpty As Integer, _
+                  check3D As Boolean, collect As Boolean, maxLines As Integer)
+
+    Dim oDef As Object = Nothing
+
+    If oDoc.DocumentType = DocumentTypeEnum.kPartDocumentObject Then
+        oDef = CType(oDoc, PartDocument).ComponentDefinition
+    ElseIf oDoc.DocumentType = DocumentTypeEnum.kAssemblyDocumentObject Then
+        oDef = CType(oDoc, AssemblyDocument).ComponentDefinition
+    Else
+        Return
+    End If
+
+    ' ---------------- 2D sketches ----------------
+    Try
+        For Each oSk As PlanarSketch In oDef.Sketches
+            EvaluateSketch(oSk, oSk.SketchEntities, "2D", prefix, sb, bad, _
+                           total, nBad, nEmpty, collect, maxLines)
+        Next
+    Catch
+    End Try
+
+    ' ---------------- 3D sketches ----------------
+    If check3D Then
+        Try
+            For Each oSk3 As Sketch3D In oDef.Sketches3D
+                EvaluateSketch(oSk3, oSk3.SketchEntities3D, "3D", prefix, sb, bad, _
+                               total, nBad, nEmpty, collect, maxLines)
+            Next
+        Catch
+        End Try
+    End If
+
+End Sub
+
+
+'=====================================================================
+' Evaluates one sketch.
+' Two independent sources of truth are used:
+'   1) the sketch level ConstraintStatus
+'   2) the entity level ConstraintStatus (fallback + detail)
+'=====================================================================
+Sub EvaluateSketch(oSk As Object, oEnts As Object, kind As String, prefix As String, _
+                   sb As System.Text.StringBuilder, bad As System.Collections.ArrayList, _
+                   ByRef total As Integer, ByRef nBad As Integer, ByRef nEmpty As Integer, _
+                   collect As Boolean, maxLines As Integer)
+
+    total += 1
+
+    Dim nEnt As Integer = 0
+    Dim nLoose As Integer = 0
+    Dim nRead As Integer = 0
+    CountEntities(oEnts, nEnt, nLoose, nRead)
+
+    ' empty sketch -> nothing to constrain
+    If nEnt = 0 Then
+        nEmpty += 1
+        Return
+    End If
+
+    Dim st As Integer = -1          ' -1 = status could not be read
+    Try
+        st = CInt(oSk.ConstraintStatus)
+    Catch
+    End Try
+
+    ' sketch itself reports fully constrained -> OK
+    If st = ConstraintStatusEnum.kFullyConstrainedConstraintStatus Then Return
+
+    ' we already returned on "fully constrained", so any status we could
+    ' actually read at this point means the sketch needs attention
+    Dim knownBad As Boolean = (st <> -1)
+
+    ' status unreadable / unknown, but every entity reports as locked -> OK
+    If Not knownBad AndAlso nRead > 0 AndAlso nLoose = 0 Then Return
+
+    nBad += 1
+    If nBad <= maxLines Then
+        sb.AppendLine("   * " & prefix & oSk.Name & "  (" & kind & ")  -  " & _
+                      StatusText(st, nLoose, nEnt, nRead))
+    End If
+    If collect Then bad.Add(oSk)
+
+End Sub
+
+
+'=====================================================================
+' Counts entities and how many of them are still free.
+'=====================================================================
+Sub CountEntities(oEnts As Object, ByRef nEnt As Integer, ByRef nLoose As Integer, ByRef nRead As Integer)
+
+    nEnt = 0
+    nLoose = 0
+    nRead = 0
+
+    Try
+        For Each oEnt As Object In oEnts
+            nEnt += 1
+            Try
+                Dim s As Integer = CInt(oEnt.ConstraintStatus)
+                nRead += 1
+                If s <> ConstraintStatusEnum.kFullyConstrainedConstraintStatus Then nLoose += 1
+            Catch
+            End Try
+        Next
+    Catch
+    End Try
+
+End Sub
+
+
+'=====================================================================
+' Human readable status.
+'=====================================================================
+Function StatusText(st As Integer, nLoose As Integer, nEnt As Integer, nRead As Integer) As String
+
+    Dim s As String
+
+    If st = ConstraintStatusEnum.kUnderConstrainedConstraintStatus Then
+        s = "under constrained"
+    ElseIf st = ConstraintStatusEnum.kOverConstrainedConstraintStatus Then
+        s = "OVER constrained"
+    ElseIf st <> -1 Then
+        s = "not fully constrained (status code " & st & ")"
+    ElseIf nRead > 0 AndAlso nLoose > 0 Then
+        s = "under constrained"
+    Else
+        s = "status could not be evaluated - open the sketch and check manually"
+    End If
+
+    If nRead > 0 AndAlso nLoose > 0 Then
+        s &= " (" & nLoose & " of " & nEnt & " entities still free)"
+    End If
+
+    Return s
+
+End Function

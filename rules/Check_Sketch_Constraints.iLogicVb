@@ -1,0 +1,90 @@
+﻿' ============================================================
+' CHECK SKETCH CONSTRAINTS
+' External iLogic Rule
+'
+' Checks all 2D Planar Sketches in the active Inventor Part
+' and reports any sketches that are not fully constrained.
+' ============================================================
+
+' Make sure a document is open
+If ThisApplication.Documents.Count = 0 Then
+    MessageBox.Show("No Inventor document is currently open.",
+                    "Sketch Constraint Check")
+    Return
+End If
+
+' Make sure the active document is a Part
+If ThisApplication.ActiveDocument.DocumentType <> _
+    DocumentTypeEnum.kPartDocumentObject Then
+
+    MessageBox.Show(
+        "This rule only works on Inventor Part (.ipt) files." & vbCrLf &
+        vbCrLf &
+        "Open a Part file and run the rule again.",
+        "Sketch Constraint Check")
+
+    Return
+End If
+
+
+' Get the active Part
+Dim oDoc As PartDocument
+oDoc = ThisApplication.ActiveDocument
+
+Dim oDef As PartComponentDefinition
+oDef = oDoc.ComponentDefinition
+
+
+' Variables for the report
+Dim oSketch As PlanarSketch
+Dim Report As String = ""
+Dim ProblemCount As Integer = 0
+Dim TotalCount As Integer = 0
+
+
+' Check every planar sketch
+For Each oSketch In oDef.Sketches
+
+    TotalCount = TotalCount + 1
+
+    If oSketch.ConstraintStatus <> _
+        ConstraintStatusEnum.kFullyConstrainedConstraintStatus Then
+
+        ProblemCount = ProblemCount + 1
+
+        Report = Report &
+                 ProblemCount.ToString & ". " &
+                 oSketch.Name & vbCrLf
+
+    End If
+
+Next
+
+
+' Display results
+If TotalCount = 0 Then
+
+    MessageBox.Show(
+        "This part contains no 2D sketches.",
+        "Sketch Constraint Check")
+
+ElseIf ProblemCount = 0 Then
+
+    MessageBox.Show(
+        "ALL SKETCHES ARE FULLY CONSTRAINED" & vbCrLf &
+        vbCrLf &
+        "Total sketches checked: " & TotalCount,
+        "Sketch Constraint Check")
+
+Else
+
+    MessageBox.Show(
+        "SKETCHES NEED ATTENTION" & vbCrLf &
+        "--------------------------------" & vbCrLf &
+        vbCrLf &
+        Report & vbCrLf &
+        "Total sketches checked: " & TotalCount & vbCrLf &
+        "Not fully constrained: " & ProblemCount,
+        "Sketch Constraint Check")
+
+End If
