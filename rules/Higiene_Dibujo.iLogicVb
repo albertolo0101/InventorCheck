@@ -1,0 +1,756 @@
+﻿'=====================================================================
+' Regla:    Higiene_Dibujo
+' Objetivo: Revisar un plano contra la norma de clase: sistema de
+'           proyección, estilo, unidades, formato, vistas, acotación y
+'           cotas con el valor sobrescrito a mano.
+'
+' Aplica a:  .idw  .dwg
+' Autor:     Alberto López
+' Añadida:   2026-09
+'
+' Genera un informe HTML. Puede revisar el plano activo o una selección
+' de archivos (una carpeta de entregas) sin abrirlos a la vista.
+'
+' NOTA: las propiedades de norma y de acotación cambian algo entre
+' versiones de Inventor. Todas se leen dentro de Try / Catch y por el
+' NOMBRE de la enumeración, nunca por su valor numérico, así que la
+' regla nunca se rompe: como mucho deja un dato "no disponible".
+'
+' Guardar como regla EXTERNA (ver README.md).
+'=====================================================================
+
+Sub Main()
+
+    '------------------------------ OPCIONES --------------------------
+    Dim USAR_DOCUMENTO_ACTIVO As Boolean = True   ' False = pedir archivos con un diálogo (modo lote)
+    Dim ABRIR_INFORME         As Boolean = True
+
+    ' Qué comprobar
+    Dim REV_NORMA        As Boolean = True   ' norma activa, sistema de proyección, unidades
+    Dim REV_FORMATO      As Boolean = True   ' tamaño de hoja, orientación, cajetín, marco
+    Dim REV_ESTILOS      As Boolean = True   ' estilos de cota y de texto en uso
+    Dim REV_VISTAS       As Boolean = True   ' número, tipo, escala y estilo de vista
+    Dim REV_COTAS        As Boolean = True   ' recuento y cotas sobrescritas
+    Dim REV_TABLAS       As Boolean = True   ' lista de piezas, globos, tabla de revisiones
+    Dim REV_IPROPERTIES  As Boolean = True
+
+    ' Criterios de la asignatura. "" = no comprobar.
+    Dim PROYECCION_ESPERADA As String = "Primer diedro"  ' "Primer diedro" | "Tercer diedro" | ""
+    Dim NORMA_ESPERADA      As String = "ISO"            ' texto que debe contener el nombre de la norma
+    Dim UNIDAD_ESPERADA     As String = "mm"
+    Dim TAMANOS_ADMITIDOS   As String = "A4,A3"          ' "" = cualquiera
+    Dim ESCALAS_ADMITIDAS   As String = ""               ' p. ej. "1:1,1:2,2:1"; "" = cualquiera
+    Dim EXIGIR_CAJETIN      As Boolean = True
+    Dim EXIGIR_LISTA_PIEZAS As Boolean = True            ' solo en planos de ensamblaje
+    Dim IPROPERTIES_OBLIGATORIAS As String = "Part Number,Title,Designer"
+    '------------------------------------------------------------------
+
+    ' ---------- lista de archivos ----------
+    Dim rutas As New System.Collections.Generic.List(Of String)
+
+    If USAR_DOCUMENTO_ACTIVO Then
+        Dim oAct As Document = ThisApplication.ActiveDocument
+        If oAct Is Nothing Then
+            MessageBox.Show("No hay ningún documento abierto.", "Higiene de plano", _
+                            MessageBoxButtons.OK, MessageBoxIcon.Exclamation)
+            Return
+        End If
+        If oAct.DocumentType <> DocumentTypeEnum.kDrawingDocumentObject Then
+            MessageBox.Show("Esta regla solo se ejecuta sobre planos (.idw / .dwg)." & vbCrLf & vbCrLf & _
+                            "Para revisar varias entregas de golpe, ponga USAR_DOCUMENTO_ACTIVO = False.", _
+                            "Higiene de plano", MessageBoxButtons.OK, MessageBoxIcon.Exclamation)
+            Return
+        End If
+        rutas.Add(oAct.FullFileName)
+    Else
+        Dim ofd As New System.Windows.Forms.OpenFileDialog
+        ofd.Title = "Seleccione los planos a revisar"
+        ofd.Filter = "Planos de Inventor (*.idw;*.dwg)|*.idw;*.dwg|Inventor (*.idw)|*.idw|AutoCAD (*.dwg)|*.dwg"
+        ofd.Multiselect = True
+        If ofd.ShowDialog() <> System.Windows.Forms.DialogResult.OK Then Return
+        For Each f As String In ofd.FileNames
+            rutas.Add(f)
+        Next
+    End If
+
+    ' ---------- revisar ----------
+    Dim nombres   As New System.Collections.Generic.List(Of String)
+    Dim datos     As New System.Collections.Generic.List(Of System.Collections.Generic.Dictionary(Of String, String))
+    Dim hallazgos As New System.Collections.Generic.List(Of System.Collections.Generic.List(Of String))
+
+    Dim silencioPrevio As Boolean = ThisApplication.SilentOperation
+    ThisApplication.SilentOperation = True
+
+    Try
+        For Each ruta As String In rutas
+
+            Dim oDoc As Document = BuscarDocAbierto(ruta)
+            Dim loAbrimos As Boolean = False
+
+            If oDoc Is Nothing Then
+                Try
+                    oDoc = ThisApplication.Documents.Open(ruta, False)
+                    loAbrimos = True
+                Catch
+                    oDoc = Nothing
+                End Try
+            End If
+
+            Dim h As New System.Collections.Generic.List(Of String)
+            Dim d As New System.Collections.Generic.Dictionary(Of String, String)
+
+            nombres.Add(System.IO.Path.GetFileName(ruta))
+
+            If oDoc Is Nothing Then
+                Anadir(h, "ALTA", "Archivo", "No se pudo abrir el archivo.")
+                datos.Add(d)
+                hallazgos.Add(h)
+                Continue For
+            End If
+
+            If oDoc.DocumentType <> DocumentTypeEnum.kDrawingDocumentObject Then
+                Anadir(h, "ALTA", "Archivo", "El archivo no es un plano de Inventor.")
+            Else
+                RevisarPlano(oDoc, d, h, _
+                             REV_NORMA, REV_FORMATO, REV_ESTILOS, REV_VISTAS, REV_COTAS, _
+                             REV_TABLAS, REV_IPROPERTIES, _
+                             PROYECCION_ESPERADA, NORMA_ESPERADA, UNIDAD_ESPERADA, _
+                             TAMANOS_ADMITIDOS, ESCALAS_ADMITIDAS, EXIGIR_CAJETIN, _
+                             EXIGIR_LISTA_PIEZAS, IPROPERTIES_OBLIGATORIAS)
+            End If
+
+            datos.Add(d)
+            hallazgos.Add(h)
+
+            If loAbrimos Then
+                Try
+                    oDoc.Close(True)
+                Catch
+                End Try
+            End If
+        Next
+    Finally
+        ThisApplication.SilentOperation = silencioPrevio
+    End Try
+
+    ' ---------- informe ----------
+    Dim rutaInforme As String = System.IO.Path.Combine(System.IO.Path.GetTempPath(), _
+                      "HigieneDibujo_" & DateTime.Now.ToString("yyyyMMdd_HHmmss") & ".html")
+
+    EscribirInformeDibujo(rutaInforme, nombres, datos, hallazgos)
+
+    If ABRIR_INFORME Then
+        Try
+            System.Diagnostics.Process.Start(rutaInforme)
+        Catch
+        End Try
+    End If
+
+    Dim totalAlta As Integer = 0
+    For Each h As System.Collections.Generic.List(Of String) In hallazgos
+        totalAlta += ContarSeveridad(h, "ALTA")
+    Next
+
+    MessageBox.Show(nombres.Count & " plano(s) revisado(s)." & vbCrLf & _
+                    "Incidencias graves: " & totalAlta & vbCrLf & vbCrLf & _
+                    "Informe:" & vbCrLf & rutaInforme, _
+                    "Higiene de plano", MessageBoxButtons.OK, MessageBoxIcon.Information)
+
+End Sub
+
+
+'=====================================================================
+' Utilidades comunes.
+'=====================================================================
+Sub Anadir(h As System.Collections.Generic.List(Of String), sev As String, cat As String, det As String)
+    h.Add(sev & "|" & cat & "|" & det)
+End Sub
+
+Function ContarSeveridad(h As System.Collections.Generic.List(Of String), sev As String) As Integer
+    Dim n As Integer = 0
+    For Each s As String In h
+        If s.StartsWith(sev & "|") Then n += 1
+    Next
+    Return n
+End Function
+
+Function BuscarDocAbierto(ruta As String) As Document
+    For Each d As Document In ThisApplication.Documents
+        Try
+            If String.Compare(d.FullFileName, ruta, True) = 0 Then Return d
+        Catch
+        End Try
+    Next
+    Return Nothing
+End Function
+
+Function LeerProp(oDoc As Document, nombreConjunto As String, nombreProp As String) As String
+    Try
+        Dim v As Object = oDoc.PropertySets.Item(nombreConjunto).Item(nombreProp).Value
+        If v Is Nothing Then Return ""
+        Return CStr(v).Trim()
+    Catch
+        Return ""
+    End Try
+End Function
+
+Function Esc2(s As String) As String
+    If s Is Nothing Then Return ""
+    s = s.Replace("&", "&amp;")
+    s = s.Replace("<", "&lt;")
+    s = s.Replace(">", "&gt;")
+    Return s
+End Function
+
+Function EnLista(valor As String, lista As String) As Boolean
+    If lista.Trim() = "" Then Return True
+    For Each p As String In lista.Split(","c)
+        If String.Compare(p.Trim(), valor.Trim(), True) = 0 Then Return True
+    Next
+    Return False
+End Function
+
+
+'=====================================================================
+' Revisión completa de un plano.
+'=====================================================================
+Sub RevisarPlano(oDoc As Document, _
+                 d As System.Collections.Generic.Dictionary(Of String, String), _
+                 h As System.Collections.Generic.List(Of String), _
+                 revNorma As Boolean, revFormato As Boolean, revEstilos As Boolean, _
+                 revVistas As Boolean, revCotas As Boolean, revTablas As Boolean, _
+                 revIProps As Boolean, _
+                 proyeccionEsperada As String, normaEsperada As String, unidadEsperada As String, _
+                 tamanosAdmitidos As String, escalasAdmitidas As String, exigirCajetin As Boolean, _
+                 exigirListaPiezas As Boolean, ipropsObligatorias As String)
+
+    Dim oDib As DrawingDocument = Nothing
+    Try
+        oDib = CType(oDoc, DrawingDocument)
+    Catch
+        Anadir(h, "ALTA", "Archivo", "No se pudo leer el plano.")
+        Return
+    End Try
+
+    '=================== norma activa ===================
+    Dim nombreNorma As String = ""
+    Dim proyeccion  As String = ""
+
+    Try
+        Dim oNorma As Object = oDib.StylesManager.ActiveStandardStyle
+        Try : nombreNorma = oNorma.Name : Catch : End Try
+        ' El sistema de proyección se lee por el NOMBRE de la enumeración
+        Try
+            Dim pt As String = oNorma.ProjectionType.ToString()
+            If pt.Contains("First") Then
+                proyeccion = "Primer diedro"
+            ElseIf pt.Contains("Third") Then
+                proyeccion = "Tercer diedro"
+            Else
+                proyeccion = pt
+            End If
+        Catch
+        End Try
+    Catch
+    End Try
+
+    d("Norma") = nombreNorma
+    d("Proyeccion") = proyeccion
+
+    If revNorma Then
+        If nombreNorma = "" Then
+            Anadir(h, "MEDIA", "Norma", "No se pudo leer la norma activa del plano.")
+        ElseIf normaEsperada <> "" AndAlso InStr(1, nombreNorma, normaEsperada, vbTextCompare) = 0 Then
+            Anadir(h, "ALTA", "Norma", _
+                   "La norma activa es <b>" & Esc2(nombreNorma) & "</b> y se esperaba una <b>" & _
+                   Esc2(normaEsperada) & "</b>. Es la señal más fiable de plantilla ajena.")
+        End If
+
+        If proyeccion = "" Then
+            Anadir(h, "MEDIA", "Norma", "No se pudo leer el sistema de proyección.")
+        ElseIf proyeccionEsperada <> "" AndAlso String.Compare(proyeccion, proyeccionEsperada, True) <> 0 Then
+            Anadir(h, "ALTA", "Norma", _
+                   "El plano está en <b>" & Esc2(proyeccion) & "</b> y la asignatura usa <b>" & _
+                   Esc2(proyeccionEsperada) & "</b>.")
+        End If
+    End If
+
+    '=================== unidades ===================
+    Dim unidad As String = ""
+    Try
+        unidad = TextoUnidad(oDoc.UnitsOfMeasure.LengthUnits.ToString())
+    Catch
+    End Try
+    d("Unidades") = unidad
+
+    If revNorma AndAlso unidadEsperada <> "" AndAlso unidad <> "" Then
+        If String.Compare(unidad, unidadEsperada, True) <> 0 Then
+            Anadir(h, "ALTA", "Unidades", _
+                   "El plano está en <b>" & Esc2(unidad) & "</b> y se esperaba <b>" & _
+                   Esc2(unidadEsperada) & "</b>.")
+        End If
+    End If
+
+    '=================== iProperties ===================
+    d("NumPieza")  = LeerProp(oDoc, "Design Tracking Properties", "Part Number")
+    d("Titulo")    = LeerProp(oDoc, "Inventor Summary Information", "Title")
+    d("Disenador") = LeerProp(oDoc, "Design Tracking Properties", "Designer")
+
+    If revIProps Then
+        For Each prop As String In ipropsObligatorias.Split(","c)
+            Dim p As String = prop.Trim()
+            If p = "" Then Continue For
+            Dim v As String = LeerProp(oDoc, "Design Tracking Properties", p)
+            If v = "" Then v = LeerProp(oDoc, "Inventor Summary Information", p)
+            If v = "" Then
+                Anadir(h, "MEDIA", "iProperties", _
+                       "La propiedad <b>" & Esc2(p) & "</b> está vacía. El cajetín se rellena desde aquí.")
+            End If
+        Next
+    End If
+
+    '=================== hojas ===================
+    Dim nHojas As Integer = 0
+    Dim nVistasTotal As Integer = 0
+    Dim nCotasTotal As Integer = 0
+    Dim nCotasModelo As Integer = 0
+    Dim nCotasPlano As Integer = 0
+    Dim nSobrescritas As Integer = 0
+    Dim esDeEnsamblaje As Boolean = False
+
+    Dim estilosCota As New System.Collections.Generic.List(Of String)
+    Dim estilosTexto As New System.Collections.Generic.List(Of String)
+    Dim escalasUsadas As New System.Collections.Generic.List(Of String)
+
+    Try
+        For Each oHoja As Sheet In oDib.Sheets
+
+            nHojas += 1
+            Dim nomHoja As String = "Hoja " & nHojas
+            Try : nomHoja = oHoja.Name : Catch : End Try
+
+            '---------- formato ----------
+            If revFormato Then
+                Dim tam As String = ""
+                Try : tam = LimpiarEnum(oHoja.Size.ToString(), "Sheet") : Catch : End Try
+                Dim orient As String = ""
+                Try : orient = LimpiarEnum(oHoja.Orientation.ToString(), "PageOrientation") : Catch : End Try
+
+                If nHojas = 1 Then
+                    d("Tamano") = tam
+                    d("Orientacion") = orient
+                End If
+
+                If tam <> "" AndAlso Not EnLista(tam, tamanosAdmitidos) Then
+                    Anadir(h, "ALTA", "Formato", _
+                           nomHoja & ": el formato es <b>" & Esc2(tam) & "</b> y se admiten " & _
+                           Esc2(tamanosAdmitidos) & ".")
+                End If
+
+                ' marco y cajetín
+                Dim tieneCajetin As Boolean = False
+                Dim nomCajetin As String = ""
+                Try
+                    If oHoja.TitleBlock IsNot Nothing Then
+                        tieneCajetin = True
+                        Try : nomCajetin = oHoja.TitleBlock.Definition.Name : Catch : End Try
+                    End If
+                Catch
+                End Try
+
+                Dim tieneMarco As Boolean = False
+                Dim nomMarco As String = ""
+                Try
+                    If oHoja.Border IsNot Nothing Then
+                        tieneMarco = True
+                        Try : nomMarco = oHoja.Border.Name : Catch : End Try
+                    End If
+                Catch
+                End Try
+
+                If nHojas = 1 Then
+                    d("Cajetin") = nomCajetin
+                    d("Marco") = nomMarco
+                End If
+
+                If exigirCajetin AndAlso Not tieneCajetin Then
+                    Anadir(h, "ALTA", "Formato", nomHoja & ": no tiene cajetín.")
+                End If
+                If Not tieneMarco Then
+                    Anadir(h, "MEDIA", "Formato", nomHoja & ": no tiene marco.")
+                End If
+            End If
+
+            '---------- vistas ----------
+            Dim nVistasHoja As Integer = 0
+            Dim nBase As Integer = 0, nProy As Integer = 0, nSec As Integer = 0
+            Dim nDet As Integer = 0, nAux As Integer = 0, nOtras As Integer = 0
+
+            If revVistas Then
+                Try
+                    For Each oVista As DrawingView In oHoja.DrawingViews
+                        nVistasHoja += 1
+                        nVistasTotal += 1
+
+                        Dim nomVista As String = ""
+                        Try : nomVista = oVista.Name : Catch : End Try
+
+                        ' tipo de vista, por nombre de enumeración
+                        Dim tipo As String = ""
+                        Try : tipo = oVista.ViewType.ToString() : Catch : End Try
+
+                        If tipo.Contains("Standard") OrElse tipo.Contains("Base") Then
+                            nBase += 1
+                        ElseIf tipo.Contains("Projected") Then
+                            nProy += 1
+                        ElseIf tipo.Contains("Section") Then
+                            nSec += 1
+                        ElseIf tipo.Contains("Detail") Then
+                            nDet += 1
+                        ElseIf tipo.Contains("Auxiliary") Then
+                            nAux += 1
+                        Else
+                            nOtras += 1
+                        End If
+
+                        ' escala
+                        Dim escala As String = ""
+                        Try : escala = oVista.ScaleString : Catch : End Try
+                        If escala = "" Then
+                            Try : escala = CStr(oVista.Scale) : Catch : End Try
+                        End If
+                        If escala <> "" AndAlso Not escalasUsadas.Contains(escala) Then escalasUsadas.Add(escala)
+
+                        If escala <> "" AndAlso Not EnLista(escala, escalasAdmitidas) Then
+                            Anadir(h, "MEDIA", "Vistas", _
+                                   nomHoja & " / " & Esc2(nomVista) & ": escala <b>" & Esc2(escala) & _
+                                   "</b>, fuera de las admitidas (" & Esc2(escalasAdmitidas) & ").")
+                        End If
+
+                        ' estilo de vista: líneas ocultas mostradas / eliminadas / sombreado
+                        Dim estilo As String = ""
+                        Try : estilo = oVista.ViewStyle.ToString() : Catch : End Try
+                        If estilo.Contains("Shaded") Then
+                            Anadir(h, "MEDIA", "Vistas", _
+                                   nomHoja & " / " & Esc2(nomVista) & ": vista <b>sombreada</b>. " & _
+                                   "En un plano acotado no procede.")
+                        End If
+
+                        ' referencia al modelo
+                        Try
+                            If oVista.ReferencedDocumentDescriptor Is Nothing Then
+                                Anadir(h, "ALTA", "Vistas", _
+                                       nomHoja & " / " & Esc2(nomVista) & ": no tiene modelo de referencia.")
+                            Else
+                                Dim oRef As Document = Nothing
+                                Try : oRef = oVista.ReferencedDocumentDescriptor.ReferencedDocument : Catch : End Try
+                                If oRef Is Nothing Then
+                                    Anadir(h, "ALTA", "Vistas", _
+                                           nomHoja & " / " & Esc2(nomVista) & _
+                                           ": la referencia al modelo está rota (falta el archivo).")
+                                ElseIf oRef.DocumentType = DocumentTypeEnum.kAssemblyDocumentObject Then
+                                    esDeEnsamblaje = True
+                                End If
+                            End If
+                        Catch
+                        End Try
+
+                        Try
+                            If oVista.Suppressed Then
+                                Anadir(h, "MEDIA", "Vistas", _
+                                       nomHoja & " / " & Esc2(nomVista) & ": vista suprimida.")
+                            End If
+                        Catch
+                        End Try
+                    Next
+                Catch
+                End Try
+
+                If nVistasHoja = 0 Then
+                    Anadir(h, "ALTA", "Vistas", nomHoja & ": no tiene ninguna vista.")
+                Else
+                    Anadir(h, "INFO", "Vistas", _
+                           nomHoja & ": " & nVistasHoja & " vista(s) - " & _
+                           nBase & " base, " & nProy & " proyectada(s), " & nSec & " corte(s), " & _
+                           nDet & " detalle(s), " & nAux & " auxiliar(es), " & nOtras & " otra(s).")
+                End If
+            End If
+
+            '---------- cotas ----------
+            If revCotas Then
+                Try
+                    For Each oCota As Object In oHoja.DrawingDimensions
+                        nCotasTotal += 1
+
+                        ' ¿procede del modelo o se ha creado en el plano?
+                        Dim esDeModelo As Integer = -1
+                        Try
+                            If oCota.ModelDimension IsNot Nothing Then esDeModelo = 1 Else esDeModelo = 0
+                        Catch
+                            Try
+                                If oCota.IsModelDimension Then esDeModelo = 1 Else esDeModelo = 0
+                            Catch
+                            End Try
+                        End Try
+                        If esDeModelo = 1 Then
+                            nCotasModelo += 1
+                        ElseIf esDeModelo = 0 Then
+                            nCotasPlano += 1
+                        End If
+
+                        ' estilo de cota en uso
+                        Try
+                            Dim est As String = oCota.Style.Name
+                            If est <> "" AndAlso Not estilosCota.Contains(est) Then estilosCota.Add(est)
+                        Catch
+                        End Try
+
+                        ' ---- el valor de la cota, ¿está sobrescrito a mano? ----
+                        ' El texto formateado de una cota sana contiene el token
+                        ' <DimensionValue/>. Si no está, el alumno ha escrito el número.
+                        Try
+                            Dim ft As String = oCota.Text.FormattedText
+                            If ft IsNot Nothing AndAlso ft <> "" Then
+                                If Not ft.Contains("DimensionValue") Then
+                                    nSobrescritas += 1
+                                    Dim visible As String = ""
+                                    Try : visible = oCota.Text.Text : Catch : End Try
+                                    Anadir(h, "ALTA", "Cotas sobrescritas", _
+                                           nomHoja & ": una cota muestra <b>" & Esc2(visible) & _
+                                           "</b> escrito a mano en lugar del valor real del modelo.")
+                                End If
+                            End If
+                        Catch
+                        End Try
+                    Next
+                Catch
+                End Try
+
+                If nCotasTotal = 0 AndAlso nHojas = 1 Then
+                    Anadir(h, "ALTA", "Cotas", "El plano no tiene ninguna cota.")
+                End If
+            End If
+
+            '---------- tablas ----------
+            If revTablas Then
+                Dim nListas As Integer = 0, nGlobos As Integer = 0, nRev As Integer = 0
+                Try : nListas = oHoja.PartsLists.Count : Catch : End Try
+                Try : nGlobos = oHoja.Balloons.Count : Catch : End Try
+                Try : nRev = oHoja.RevisionTables.Count : Catch : End Try
+
+                If esDeEnsamblaje AndAlso exigirListaPiezas Then
+                    If nListas = 0 Then
+                        Anadir(h, "ALTA", "Tablas", _
+                               nomHoja & ": plano de ensamblaje sin lista de piezas.")
+                    End If
+                    If nGlobos = 0 Then
+                        Anadir(h, "ALTA", "Tablas", _
+                               nomHoja & ": plano de ensamblaje sin globos de referencia.")
+                    End If
+                End If
+
+                If nHojas = 1 Then
+                    d("Tablas") = nListas & " lista(s), " & nGlobos & " globo(s), " & nRev & " tabla(s) de revisión"
+                End If
+            End If
+
+        Next
+    Catch
+    End Try
+
+    d("Hojas") = CStr(nHojas)
+    d("Vistas") = CStr(nVistasTotal)
+    d("Cotas") = nCotasTotal & " (" & nCotasModelo & " del modelo / " & nCotasPlano & " del plano)"
+    d("Sobrescritas") = CStr(nSobrescritas)
+    d("Escalas") = String.Join(", ", escalasUsadas.ToArray())
+
+    '=================== estilos en uso ===================
+    If revEstilos Then
+        Try
+            For Each oTexto As Object In oDib.StylesManager.TextStyles
+                Try
+                    If oTexto.InUse Then
+                        Dim n As String = oTexto.Name
+                        If Not estilosTexto.Contains(n) Then estilosTexto.Add(n)
+                    End If
+                Catch
+                End Try
+            Next
+        Catch
+        End Try
+
+        d("EstilosCota") = String.Join(", ", estilosCota.ToArray())
+        d("EstilosTexto") = String.Join(", ", estilosTexto.ToArray())
+
+        If estilosCota.Count > 1 Then
+            Anadir(h, "MEDIA", "Estilos", _
+                   "Se usan " & estilosCota.Count & " estilos de cota distintos (" & _
+                   Esc2(String.Join(", ", estilosCota.ToArray())) & "). Un plano debe acotarse con uno solo.")
+        End If
+        If estilosTexto.Count > 2 Then
+            Anadir(h, "INFO", "Estilos", _
+                   "Hay " & estilosTexto.Count & " estilos de texto en uso: " & _
+                   Esc2(String.Join(", ", estilosTexto.ToArray())) & ".")
+        End If
+    End If
+
+    '=================== estado general ===================
+    Try
+        If oDoc.RequiresUpdate Then
+            Anadir(h, "ALTA", "Actualización", _
+                   "El plano está desactualizado respecto al modelo: falta pulsar Actualizar.")
+        End If
+    Catch
+    End Try
+
+    If nHojas = 0 Then
+        Anadir(h, "ALTA", "Formato", "El plano no tiene ninguna hoja.")
+    End If
+
+End Sub
+
+
+'=====================================================================
+' "kA3SheetSize" -> "A3"     "kLandscapePageOrientation" -> "Landscape"
+'=====================================================================
+Function LimpiarEnum(s As String, sufijo As String) As String
+    If s Is Nothing Then Return ""
+    Dim r As String = s
+    If r.StartsWith("k") Then r = r.Substring(1)
+    r = r.Replace(sufijo, "")
+    Return r
+End Function
+
+
+Function TextoUnidad(u As String) As String
+    If u Is Nothing Then Return ""
+    If u.Contains("Millimeter") Then Return "mm"
+    If u.Contains("Centimeter") Then Return "cm"
+    If u.Contains("Meter") Then Return "m"
+    If u.Contains("Inch") Then Return "in"
+    If u.Contains("Foot") Then Return "ft"
+    Return LimpiarEnum(u, "LengthUnits")
+End Function
+
+
+'=====================================================================
+' Informe HTML.
+'=====================================================================
+Sub EscribirInformeDibujo(ruta As String, _
+                          nombres As System.Collections.Generic.List(Of String), _
+                          datos As System.Collections.Generic.List(Of System.Collections.Generic.Dictionary(Of String, String)), _
+                          hallazgos As System.Collections.Generic.List(Of System.Collections.Generic.List(Of String)))
+
+    Dim h As New System.Text.StringBuilder
+
+    h.AppendLine("<html><head><meta charset='utf-8'><title>Higiene de plano</title><style>")
+    h.AppendLine("body{font-family:Segoe UI,Arial,sans-serif;font-size:13px;margin:24px;color:#222}")
+    h.AppendLine("h1{font-size:20px} h2{font-size:16px;margin-top:28px;border-bottom:1px solid #ccc;padding-bottom:4px}")
+    h.AppendLine("table{border-collapse:collapse;width:100%;margin-top:8px}")
+    h.AppendLine("th,td{border:1px solid #ccc;padding:5px 7px;text-align:left;vertical-align:top}")
+    h.AppendLine("th{background:#eee}")
+    h.AppendLine("tr.alta td{background:#ffd6d6} tr.media td{background:#fff0cc} tr.info td{background:#f4f4f4}")
+    h.AppendLine("td.sev{font-weight:bold;white-space:nowrap;width:70px}")
+    h.AppendLine(".ok{color:#177245;font-weight:bold}")
+    h.AppendLine(".nota{background:#f0f4ff;border-left:4px solid #4a6fd0;padding:10px 14px;margin-top:18px}")
+    h.AppendLine("</style></head><body>")
+
+    h.AppendLine("<h1>Higiene de plano</h1>")
+    h.AppendLine("<p>" & nombres.Count & " documento(s) &middot; generado el " & Esc2(CStr(DateTime.Now)) & "</p>")
+
+    '---------------- resumen ----------------
+    h.AppendLine("<h2>Resumen</h2>")
+    h.AppendLine("<table><tr><th>Archivo</th><th>Graves</th><th>Descuidos</th><th>Avisos</th>" & _
+                 "<th>Norma</th><th>Proyección</th><th>Formato</th><th>Hojas</th><th>Vistas</th>" & _
+                 "<th>Cotas</th><th>Sobrescritas</th></tr>")
+    For i As Integer = 0 To nombres.Count - 1
+        Dim d As System.Collections.Generic.Dictionary(Of String, String) = datos(i)
+        Dim nA As Integer = ContarSeveridad(hallazgos(i), "ALTA")
+        Dim nM As Integer = ContarSeveridad(hallazgos(i), "MEDIA")
+        Dim nI As Integer = ContarSeveridad(hallazgos(i), "INFO")
+        Dim cls As String = "info"
+        If nA > 0 Then
+            cls = "alta"
+        ElseIf nM > 0 Then
+            cls = "media"
+        End If
+        h.AppendLine("<tr class='" & cls & "'><td>" & Esc2(nombres(i)) & "</td>" & _
+                     "<td>" & nA & "</td><td>" & nM & "</td><td>" & nI & "</td>" & _
+                     "<td>" & Esc2(Val3(d, "Norma")) & "</td>" & _
+                     "<td>" & Esc2(Val3(d, "Proyeccion")) & "</td>" & _
+                     "<td>" & Esc2(Val3(d, "Tamano")) & "</td>" & _
+                     "<td>" & Esc2(Val3(d, "Hojas")) & "</td>" & _
+                     "<td>" & Esc2(Val3(d, "Vistas")) & "</td>" & _
+                     "<td>" & Esc2(Val3(d, "Cotas")) & "</td>" & _
+                     "<td>" & Esc2(Val3(d, "Sobrescritas")) & "</td></tr>")
+    Next
+    h.AppendLine("</table>")
+
+    '---------------- detalle ----------------
+    For i As Integer = 0 To nombres.Count - 1
+        Dim d As System.Collections.Generic.Dictionary(Of String, String) = datos(i)
+
+        h.AppendLine("<h2>" & Esc2(nombres(i)) & "</h2>")
+
+        h.AppendLine("<table><tr><th>Unidades</th><th>Orientación</th><th>Cajetín</th><th>Marco</th>" & _
+                     "<th>Escalas</th><th>Estilos de cota</th><th>Tablas</th></tr>")
+        h.AppendLine("<tr><td>" & Esc2(Val3(d, "Unidades")) & "</td>" & _
+                     "<td>" & Esc2(Val3(d, "Orientacion")) & "</td>" & _
+                     "<td>" & Esc2(Val3(d, "Cajetin")) & "</td>" & _
+                     "<td>" & Esc2(Val3(d, "Marco")) & "</td>" & _
+                     "<td>" & Esc2(Val3(d, "Escalas")) & "</td>" & _
+                     "<td>" & Esc2(Val3(d, "EstilosCota")) & "</td>" & _
+                     "<td>" & Esc2(Val3(d, "Tablas")) & "</td></tr></table>")
+
+        Dim lista As System.Collections.Generic.List(Of String) = hallazgos(i)
+        If lista.Count = 0 Then
+            h.AppendLine("<p class='ok'>Sin incidencias.</p>")
+            Continue For
+        End If
+
+        h.AppendLine("<table><tr><th>Severidad</th><th>Categoría</th><th>Detalle</th></tr>")
+        EscribirFilas(h, lista, "ALTA", "alta")
+        EscribirFilas(h, lista, "MEDIA", "media")
+        EscribirFilas(h, lista, "INFO", "info")
+        h.AppendLine("</table>")
+    Next
+
+    '---------------- cómo leer esto ----------------
+    h.AppendLine("<div class='nota'><b>Cómo leer esto</b><br><br>")
+    h.AppendLine("<b>Cotas sobrescritas</b> es la comprobación que más cuesta hacer a ojo y la que más conviene mirar. ")
+    h.AppendLine("Inventor guarda en cada cota un token que significa <i>usa el valor real del modelo</i>. Si ese token ")
+    h.AppendLine("no está, alguien ha escrito el número a mano encima: el plano dice una cosa y el modelo otra. ")
+    h.AppendLine("A veces es legítimo (una cota con prefijo o sufijo bien puesto lo conserva), pero un valor tecleado ")
+    h.AppendLine("nunca lo es.<br><br>")
+    h.AppendLine("La <b>norma activa</b> y el <b>tamaño de hoja, marco y cajetín</b> son la huella práctica de la plantilla ")
+    h.AppendLine("usada, porque el nombre de la plantilla no se guarda en el archivo de forma fiable.<br><br>")
+    h.AppendLine("El reparto de cotas <b>del modelo</b> frente a <b>del plano</b> indica cómo se ha acotado: recuperar las ")
+    h.AppendLine("cotas del modelo y acotar directamente en el plano no valen lo mismo según lo que pida el enunciado. ")
+    h.AppendLine("Si su versión de Inventor no expone ese dato, ambas columnas saldrán a cero y el total seguirá siendo correcto.<br><br>")
+    h.AppendLine("El <b>sistema de proyección</b> se lee de la norma activa del documento. Compruébelo una vez sobre un ")
+    h.AppendLine("plano cuyo diedro conozca antes de fiarse de la columna en toda una clase.")
+    h.AppendLine("</div>")
+
+    h.AppendLine("</body></html>")
+
+    System.IO.File.WriteAllText(ruta, h.ToString(), System.Text.Encoding.UTF8)
+
+End Sub
+
+
+Sub EscribirFilas(h As System.Text.StringBuilder, _
+                  lista As System.Collections.Generic.List(Of String), _
+                  sev As String, cls As String)
+    For Each s As String In lista
+        If Not s.StartsWith(sev & "|") Then Continue For
+        Dim partes() As String = s.Split(New Char() {"|"c}, 3)
+        h.AppendLine("<tr class='" & cls & "'><td class='sev'>" & partes(0) & "</td><td>" & _
+                     partes(1) & "</td><td>" & partes(2) & "</td></tr>")
+    Next
+End Sub
+
+
+Function Val3(d As System.Collections.Generic.Dictionary(Of String, String), clave As String) As String
+    If d.ContainsKey(clave) Then Return d(clave)
+    Return ""
+End Function

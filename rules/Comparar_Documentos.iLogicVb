@@ -1,0 +1,553 @@
+﻿'=====================================================================
+' Regla:    Comparar_Documentos
+' Objetivo: Comparar varias entregas entre sí y ordenar cada pareja por
+'           la probabilidad de que una sea copia de la otra.
+'
+' Aplica a:  .ipt  .iam
+' Autor:     Alberto López
+' Añadida:   2026-09
+'
+' Seleccione 2 o más archivos de Inventor, se toma la huella de cada uno
+' (metadatos, geometría, bocetos, operaciones, parámetros) y se escribe
+' un informe HTML con las parejas ordenadas de más a menos sospechosa.
+'
+' Guardar como regla EXTERNA (ver README.md). No necesita ningún
+' documento abierto: la propia regla pide los archivos.
+'=====================================================================
+
+Sub Main()
+
+    '------------------------------ OPCIONES --------------------------
+    Dim DECIMALES     As Integer = 4      ' redondeo de longitudes / cotas (cm, unidades de base de datos)
+    Dim ABRIR_INFORME As Boolean = True   ' abrir el informe HTML al terminar
+    Dim PUNTUACION_MIN As Integer = 1     ' solo listar parejas que lleguen a esta puntuación
+    '------------------------------------------------------------------
+
+    Dim ofd As New System.Windows.Forms.OpenFileDialog
+    ofd.Title = "Seleccione dos o más documentos para comparar"
+    ofd.Filter = "Archivos de Inventor (*.ipt;*.iam)|*.ipt;*.iam|Piezas (*.ipt)|*.ipt|Ensamblajes (*.iam)|*.iam"
+    ofd.Multiselect = True
+
+    If ofd.ShowDialog() <> System.Windows.Forms.DialogResult.OK Then Return
+
+    Dim archivos() As String = ofd.FileNames
+    If archivos.Length < 2 Then
+        MessageBox.Show("Seleccione al menos dos archivos.", "Comparar documentos", _
+                        MessageBoxButtons.OK, MessageBoxIcon.Exclamation)
+        Return
+    End If
+
+    Dim nombres As New System.Collections.Generic.List(Of String)
+    Dim metas   As New System.Collections.Generic.List(Of System.Collections.Generic.Dictionary(Of String, String))
+    Dim huellas As New System.Collections.Generic.List(Of System.Collections.Generic.List(Of String))
+
+    Dim silencioPrevio As Boolean = ThisApplication.SilentOperation
+    ThisApplication.SilentOperation = True
+
+    Try
+        For Each f As String In archivos
+
+            Dim oDoc As Document = BuscarDocAbierto(f)
+            Dim loAbrimosNosotros As Boolean = False
+
+            If oDoc Is Nothing Then
+                Try
+                    oDoc = ThisApplication.Documents.Open(f, False)   ' abrir invisible
+                    loAbrimosNosotros = True
+                Catch ex As Exception
+                    oDoc = Nothing
+                End Try
+            End If
+
+            If oDoc Is Nothing Then
+                nombres.Add(System.IO.Path.GetFileName(f))
+                Dim m0 As New System.Collections.Generic.Dictionary(Of String, String)
+                m0("Archivo") = f
+                m0("Error") = "no se pudo abrir"
+                metas.Add(m0)
+                huellas.Add(New System.Collections.Generic.List(Of String))
+                Continue For
+            End If
+
+            Dim m As New System.Collections.Generic.Dictionary(Of String, String)
+            Dim s As New System.Collections.Generic.List(Of String)
+
+            TomarHuella(oDoc, f, m, s, DECIMALES)
+
+            nombres.Add(System.IO.Path.GetFileName(f))
+            metas.Add(m)
+            huellas.Add(s)
+
+            If loAbrimosNosotros Then
+                Try
+                    oDoc.Close(True)          ' cerrar sin guardar
+                Catch
+                End Try
+            End If
+        Next
+    Finally
+        ThisApplication.SilentOperation = silencioPrevio
+    End Try
+
+    '------------------------- construir el informe -------------------
+    Dim rutaInforme As String = System.IO.Path.Combine(System.IO.Path.GetTempPath(), _
+                      "InventorComparar_" & DateTime.Now.ToString("yyyyMMdd_HHmmss") & ".html")
+
+    EscribirInforme(rutaInforme, nombres, metas, huellas, PUNTUACION_MIN)
+
+    If ABRIR_INFORME Then
+        Try
+            System.Diagnostics.Process.Start(rutaInforme)
+        Catch
+        End Try
+    End If
+
+    MessageBox.Show(archivos.Length & " documentos comparados." & vbCrLf & vbCrLf & _
+                    "Informe:" & vbCrLf & rutaInforme, "Comparar documentos", _
+                    MessageBoxButtons.OK, MessageBoxIcon.Information)
+
+End Sub
+
+
+'=====================================================================
+' Busca un documento ya abierto por su ruta, para no cerrar nunca el
+' trabajo del propio usuario.
+'=====================================================================
+Function BuscarDocAbierto(ruta As String) As Document
+    For Each d As Document In ThisApplication.Documents
+        Try
+            If String.Compare(d.FullFileName, ruta, True) = 0 Then Return d
+        Catch
+        End Try
+    Next
+    Return Nothing
+End Function
+
+
+'=====================================================================
+' Lee una iProperty; devuelve "" si no existe.
+'=====================================================================
+Function LeerProp(oDoc As Document, nombreConjunto As String, nombreProp As String) As String
+    Try
+        Dim v As Object = oDoc.PropertySets.Item(nombreConjunto).Item(nombreProp).Value
+        If v Is Nothing Then Return ""
+        Return CStr(v).Trim()
+    Catch
+        Return ""
+    End Try
+End Function
+
+
+'=====================================================================
+' Extrae de un documento todo aquello que después se compara.
+'=====================================================================
+Sub TomarHuella(oDoc As Document, ruta As String, _
+                m As System.Collections.Generic.Dictionary(Of String, String), _
+                huellas As System.Collections.Generic.List(Of String), decimales As Integer)
+
+    m("Archivo") = ruta
+
+    '-------- identidad / metadatos --------
+    Try
+        m("IdInterno") = oDoc.InternalName
+    Catch
+        m("IdInterno") = ""
+    End Try
+
+    m("Autor")     = LeerProp(oDoc, "Inventor Summary Information", "Author")
+    m("Titulo")    = LeerProp(oDoc, "Inventor Summary Information", "Title")
+    m("Palabras")  = LeerProp(oDoc, "Inventor Summary Information", "Keywords")
+    m("Comentarios") = LeerProp(oDoc, "Inventor Summary Information", "Comments")
+    m("Revision")  = LeerProp(oDoc, "Inventor Summary Information", "Revision Number")
+    m("Empresa")   = LeerProp(oDoc, "Inventor Document Summary Information", "Company")
+    m("Creado")    = LeerProp(oDoc, "Design Tracking Properties", "Creation Time")
+    m("Disenador") = LeerProp(oDoc, "Design Tracking Properties", "Designer")
+    m("Ingeniero") = LeerProp(oDoc, "Design Tracking Properties", "Engineer")
+    m("NumPieza")  = LeerProp(oDoc, "Design Tracking Properties", "Part Number")
+
+    Try
+        m("Modificado") = CStr(System.IO.File.GetLastWriteTime(ruta))
+    Catch
+        m("Modificado") = ""
+    End Try
+
+    '-------- definición del componente --------
+    Dim oDef As Object = Nothing
+    If oDoc.DocumentType = DocumentTypeEnum.kPartDocumentObject Then
+        oDef = CType(oDoc, PartDocument).ComponentDefinition
+    ElseIf oDoc.DocumentType = DocumentTypeEnum.kAssemblyDocumentObject Then
+        oDef = CType(oDoc, AssemblyDocument).ComponentDefinition
+    Else
+        m("Error") = "tipo de documento no admitido"
+        Return
+    End If
+
+    '-------- geometría --------
+    Try
+        m("Volumen") = Math.Round(oDef.MassProperties.Volume, 6).ToString("F6")
+    Catch
+        m("Volumen") = ""
+    End Try
+    Try
+        m("Area") = Math.Round(oDef.MassProperties.Area, 6).ToString("F6")
+    Catch
+        m("Area") = ""
+    End Try
+    Try
+        Dim rb As Object = oDef.RangeBox
+        m("CajaEnvolvente") = Math.Round(rb.MaxPoint.X - rb.MinPoint.X, 4).ToString("F4") & " x " & _
+                              Math.Round(rb.MaxPoint.Y - rb.MinPoint.Y, 4).ToString("F4") & " x " & _
+                              Math.Round(rb.MaxPoint.Z - rb.MinPoint.Z, 4).ToString("F4")
+    Catch
+        m("CajaEnvolvente") = ""
+    End Try
+
+    '-------- operaciones --------
+    Dim huellaOper As New System.Text.StringBuilder
+    Dim nombresOper As New System.Text.StringBuilder
+    Dim nOper As Integer = 0
+    Try
+        For Each oFeat As Object In oDef.Features
+            nOper += 1
+            Try
+                huellaOper.Append(CStr(CInt(oFeat.Type)) & ".")
+                nombresOper.Append(oFeat.Name & "; ")
+            Catch
+            End Try
+        Next
+    Catch
+    End Try
+    m("Operaciones") = CStr(nOper)
+    m("HuellaOper") = huellaOper.ToString()
+    m("NombresOper") = nombresOper.ToString()
+
+    '-------- parámetros --------
+    Dim valoresPar As New System.Collections.Generic.List(Of String)
+    Try
+        For Each oPar As Object In oDef.Parameters.ModelParameters
+            Try
+                valoresPar.Add(Math.Round(CDbl(oPar.Value), decimales).ToString("F4"))
+            Catch
+            End Try
+        Next
+    Catch
+    End Try
+    valoresPar.Sort()
+    m("NumParam") = CStr(valoresPar.Count)
+    m("HuellaParam") = String.Join(",", valoresPar.ToArray())
+
+    '-------- bocetos --------
+    Dim nBoc As Integer = 0
+    Try
+        For Each oSk As PlanarSketch In oDef.Sketches
+            nBoc += 1
+            huellas.Add(HuellaBoceto(oSk, decimales))
+        Next
+    Catch
+    End Try
+    m("Bocetos") = CStr(nBoc)
+
+End Sub
+
+
+'=====================================================================
+' Construye la cadena de huella de un boceto.
+' No depende de los nombres ni del orden en que se dibujó.
+'=====================================================================
+Function HuellaBoceto(oSk As Object, decimales As Integer) As String
+
+    Dim nLineas As Integer = 0, nCirculos As Integer = 0, nArcos As Integer = 0
+    Dim nSplines As Integer = 0, nPuntos As Integer = 0, nElipses As Integer = 0
+    Dim nGeom As Integer = 0, nCotas As Integer = 0
+
+    Try : nLineas   = oSk.SketchLines.Count       : Catch : End Try
+    Try : nCirculos = oSk.SketchCircles.Count     : Catch : End Try
+    Try : nArcos    = oSk.SketchArcs.Count        : Catch : End Try
+    Try : nSplines  = oSk.SketchSplines.Count     : Catch : End Try
+    Try : nPuntos   = oSk.SketchPoints.Count      : Catch : End Try
+    Try : nElipses  = oSk.SketchEllipses.Count    : Catch : End Try
+    Try : nGeom     = oSk.GeometricConstraints.Count : Catch : End Try
+    Try : nCotas    = oSk.DimensionConstraints.Count : Catch : End Try
+
+    ' longitud total de todos los segmentos rectos
+    Dim longTotal As Double = 0
+    Try
+        For Each oLn As Object In oSk.SketchLines
+            Try
+                Dim p1 As Object = oLn.StartSketchPoint.Geometry
+                Dim p2 As Object = oLn.EndSketchPoint.Geometry
+                longTotal += Math.Sqrt((p2.X - p1.X) ^ 2 + (p2.Y - p1.Y) ^ 2)
+            Catch
+            End Try
+        Next
+    Catch
+    End Try
+
+    ' radios ordenados
+    Dim radios As New System.Collections.Generic.List(Of String)
+    Try
+        For Each oC As Object In oSk.SketchCircles
+            Try : radios.Add(Math.Round(CDbl(oC.Radius), decimales).ToString("F4")) : Catch : End Try
+        Next
+    Catch
+    End Try
+    Try
+        For Each oA As Object In oSk.SketchArcs
+            Try : radios.Add(Math.Round(CDbl(oA.Radius), decimales).ToString("F4")) : Catch : End Try
+        Next
+    Catch
+    End Try
+    radios.Sort()
+
+    ' valores de cota ordenados
+    Dim cotas As New System.Collections.Generic.List(Of String)
+    Try
+        For Each oD As Object In oSk.DimensionConstraints
+            Try : cotas.Add(Math.Round(CDbl(oD.Parameter.Value), decimales).ToString("F4")) : Catch : End Try
+        Next
+    Catch
+    End Try
+    cotas.Sort()
+
+    Return "L" & nLineas & " C" & nCirculos & " A" & nArcos & " S" & nSplines & _
+           " P" & nPuntos & " E" & nElipses & " G" & nGeom & " D" & nCotas & _
+           " | long=" & Math.Round(longTotal, decimales).ToString("F4") & _
+           " | r=" & String.Join(",", radios.ToArray()) & _
+           " | c=" & String.Join(",", cotas.ToArray())
+
+End Function
+
+
+'=====================================================================
+' Puntúa una pareja. Devuelve 0-100 y rellena "motivos".
+'=====================================================================
+Function PuntuarPareja(a As System.Collections.Generic.Dictionary(Of String, String), _
+                       b As System.Collections.Generic.Dictionary(Of String, String), _
+                       ha As System.Collections.Generic.List(Of String), _
+                       hb As System.Collections.Generic.List(Of String), _
+                       motivos As System.Collections.Generic.List(Of String), _
+                       ByRef bocetosCoincidentes As Integer) As Integer
+
+    Dim punt As Integer = 0
+    bocetosCoincidentes = 0
+
+    ' ---- prueba de identidad fuerte ----
+    If Igual(a, b, "IdInterno") Then
+        punt += 100
+        motivos.Add("MISMO ID INTERNO DE DOCUMENTO - un archivo es copia del otro")
+    End If
+
+    If Igual(a, b, "Creado") Then
+        punt += 55
+        motivos.Add("misma fecha de creación (" & a("Creado") & ")")
+    End If
+
+    If Igual(a, b, "Autor") Then
+        punt += 12
+        motivos.Add("mismo Autor (" & a("Autor") & ")")
+    End If
+    If Igual(a, b, "Disenador") Then
+        punt += 10
+        motivos.Add("mismo Diseñador (" & a("Disenador") & ")")
+    End If
+    If Igual(a, b, "Empresa") Then
+        punt += 3
+        motivos.Add("misma Empresa")
+    End If
+    If Igual(a, b, "NumPieza") Then
+        punt += 3
+        motivos.Add("mismo Número de pieza")
+    End If
+
+    ' ---- prueba de proceso ----
+    If Igual(a, b, "HuellaOper") Then
+        punt += 15
+        motivos.Add("misma secuencia de tipos de operación (" & a("Operaciones") & " operaciones)")
+    End If
+    If Igual(a, b, "HuellaParam") AndAlso a("NumParam") <> "0" Then
+        punt += 10
+        motivos.Add("mismos valores de parámetros (" & a("NumParam") & " parámetros)")
+    End If
+
+    ' ---- huellas de boceto ----
+    Dim bolsa As New System.Collections.Generic.List(Of String)
+    bolsa.AddRange(hb)
+    For Each s As String In ha
+        If bolsa.Contains(s) Then
+            bolsa.Remove(s)
+            bocetosCoincidentes += 1
+        End If
+    Next
+
+    Dim maxBoc As Integer = Math.Max(ha.Count, hb.Count)
+    If maxBoc > 0 AndAlso bocetosCoincidentes > 0 Then
+        Dim frac As Double = bocetosCoincidentes / maxBoc
+        punt += CInt(Math.Round(frac * 35))
+        motivos.Add(bocetosCoincidentes & " de " & maxBoc & " huellas de boceto idénticas")
+    End If
+
+    ' ---- geometría (débil por sí sola) ----
+    If Igual(a, b, "Volumen") Then
+        punt += 8
+        motivos.Add("mismo volumen (es lo esperable si ambos modelan la misma pieza)")
+    End If
+
+    If punt > 100 Then punt = 100
+    Return punt
+
+End Function
+
+
+Function Igual(a As System.Collections.Generic.Dictionary(Of String, String), _
+               b As System.Collections.Generic.Dictionary(Of String, String), _
+               clave As String) As Boolean
+    If Not a.ContainsKey(clave) Then Return False
+    If Not b.ContainsKey(clave) Then Return False
+    If a(clave) = "" Then Return False
+    Return (a(clave) = b(clave))
+End Function
+
+
+Function Esc(s As String) As String
+    If s Is Nothing Then Return ""
+    s = s.Replace("&", "&amp;")
+    s = s.Replace("<", "&lt;")
+    s = s.Replace(">", "&gt;")
+    Return s
+End Function
+
+
+'=====================================================================
+' Escribe el informe HTML.
+'=====================================================================
+Sub EscribirInforme(ruta As String, _
+                    nombres As System.Collections.Generic.List(Of String), _
+                    metas As System.Collections.Generic.List(Of System.Collections.Generic.Dictionary(Of String, String)), _
+                    huellas As System.Collections.Generic.List(Of System.Collections.Generic.List(Of String)), _
+                    puntMin As Integer)
+
+    Dim h As New System.Text.StringBuilder
+
+    h.AppendLine("<html><head><meta charset='utf-8'><title>Comparación de documentos de Inventor</title><style>")
+    h.AppendLine("body{font-family:Segoe UI,Arial,sans-serif;font-size:13px;margin:24px;color:#222}")
+    h.AppendLine("h1{font-size:20px} h2{font-size:16px;margin-top:28px;border-bottom:1px solid #ccc;padding-bottom:4px}")
+    h.AppendLine("table{border-collapse:collapse;width:100%;margin-top:8px}")
+    h.AppendLine("th,td{border:1px solid #ccc;padding:5px 7px;text-align:left;vertical-align:top}")
+    h.AppendLine("th{background:#eee}")
+    h.AppendLine("tr.rojo td{background:#ffd6d6} tr.ambar td{background:#fff0cc} tr.ok td{background:#f4f4f4}")
+    h.AppendLine(".mono{font-family:Consolas,monospace;font-size:11px}")
+    h.AppendLine(".nota{background:#f0f4ff;border-left:4px solid #4a6fd0;padding:10px 14px;margin-top:18px}")
+    h.AppendLine("</style></head><body>")
+
+    h.AppendLine("<h1>Comparación de documentos de Inventor</h1>")
+    h.AppendLine("<p>" & nombres.Count & " documentos &middot; generado el " & Esc(CStr(DateTime.Now)) & "</p>")
+
+    '---------------- documentos ----------------
+    h.AppendLine("<h2>1. Documentos</h2><table><tr><th>#</th><th>Archivo</th><th>ID interno</th>" & _
+                 "<th>Autor</th><th>Diseñador</th><th>Creado</th><th>Volumen</th>" & _
+                 "<th>Bocetos</th><th>Operaciones</th></tr>")
+    For i As Integer = 0 To nombres.Count - 1
+        Dim m As System.Collections.Generic.Dictionary(Of String, String) = metas(i)
+        h.Append("<tr><td>" & (i + 1) & "</td><td>" & Esc(nombres(i)) & "</td>")
+        h.Append("<td class='mono'>" & Esc(Val2(m, "IdInterno")) & "</td>")
+        h.Append("<td>" & Esc(Val2(m, "Autor")) & "</td>")
+        h.Append("<td>" & Esc(Val2(m, "Disenador")) & "</td>")
+        h.Append("<td>" & Esc(Val2(m, "Creado")) & "</td>")
+        h.Append("<td>" & Esc(Val2(m, "Volumen")) & "</td>")
+        h.Append("<td>" & Esc(Val2(m, "Bocetos")) & "</td>")
+        h.Append("<td>" & Esc(Val2(m, "Operaciones")) & "</td></tr>")
+        h.AppendLine("")
+    Next
+    h.AppendLine("</table>")
+
+    '---------------- parejas ----------------
+    Dim claves As New System.Collections.Generic.List(Of String)
+    Dim mapaMotivos As New System.Collections.Generic.Dictionary(Of String, String)
+
+    For i As Integer = 0 To nombres.Count - 2
+        For j As Integer = i + 1 To nombres.Count - 1
+            Dim motivos As New System.Collections.Generic.List(Of String)
+            Dim coincid As Integer = 0
+            Dim pt As Integer = PuntuarPareja(metas(i), metas(j), huellas(i), huellas(j), motivos, coincid)
+            If pt >= puntMin Then
+                Dim k As String = pt.ToString("000") & "|" & i & "|" & j
+                claves.Add(k)
+                mapaMotivos(k) = String.Join("<br>", motivos.ToArray())
+            End If
+        Next
+    Next
+    claves.Sort()
+    claves.Reverse()
+
+    h.AppendLine("<h2>2. Parejas, de más a menos sospechosa</h2>")
+    If claves.Count = 0 Then
+        h.AppendLine("<p>Ninguna pareja comparte nada que merezca informarse.</p>")
+    Else
+        h.AppendLine("<table><tr><th>Puntuación</th><th>Documento A</th><th>Documento B</th><th>Indicios</th></tr>")
+        For Each k As String In claves
+            Dim partes() As String = k.Split("|"c)
+            Dim pt As Integer = CInt(partes(0))
+            Dim i As Integer = CInt(partes(1))
+            Dim j As Integer = CInt(partes(2))
+            Dim cls As String = "ok"
+            If pt >= 80 Then
+                cls = "rojo"
+            ElseIf pt >= 45 Then
+                cls = "ambar"
+            End If
+            h.AppendLine("<tr class='" & cls & "'><td><b>" & pt & "</b></td><td>" & Esc(nombres(i)) & _
+                         "</td><td>" & Esc(nombres(j)) & "</td><td>" & mapaMotivos(k) & "</td></tr>")
+        Next
+        h.AppendLine("</table>")
+    End If
+
+    '---------------- huellas de boceto compartidas ----------------
+    h.AppendLine("<h2>3. Huellas de boceto presentes en más de un documento</h2>")
+    Dim vistas As New System.Collections.Generic.Dictionary(Of String, String)
+    For i As Integer = 0 To nombres.Count - 1
+        For Each s As String In huellas(i)
+            If vistas.ContainsKey(s) Then
+                If Not vistas(s).Contains(nombres(i)) Then vistas(s) = vistas(s) & ", " & nombres(i)
+            Else
+                vistas(s) = nombres(i)
+            End If
+        Next
+    Next
+
+    Dim algunaCompartida As Boolean = False
+    h.AppendLine("<table><tr><th>Documentos</th><th>Huella</th></tr>")
+    For Each kv As System.Collections.Generic.KeyValuePair(Of String, String) In vistas
+        If kv.Value.Contains(",") Then
+            algunaCompartida = True
+            h.AppendLine("<tr><td>" & Esc(kv.Value) & "</td><td class='mono'>" & Esc(kv.Key) & "</td></tr>")
+        End If
+    Next
+    h.AppendLine("</table>")
+    If Not algunaCompartida Then h.AppendLine("<p>Ninguna.</p>")
+
+    '---------------- cómo leer esto ----------------
+    h.AppendLine("<div class='nota'><b>Cómo leer esto</b><br><br>")
+    h.AppendLine("El <b>ID interno</b> es el GUID que Inventor graba en el archivo la primera vez que se crea. ")
+    h.AppendLine("Sobrevive a copias, cambios de nombre y Guardar como. Que dos entregas lo compartan no es casualidad.<br><br>")
+    h.AppendLine("<b>Misma fecha de creación</b> significa mismo archivo de origen, que también puede ser un archivo ")
+    h.AppendLine("de partida o una plantilla legítima repartida a toda la clase. Compruébelo antes de sacar conclusiones.<br><br>")
+    h.AppendLine("<b>Volumen, dimensiones y huellas de boceto idénticos</b> son lo esperable cuando todo el mundo modela ")
+    h.AppendLine("la misma pieza a partir del mismo plano. Por sí solos no significan nada. Importan cuando se combinan ")
+    h.AppendLine("con coincidencias de metadatos, o cuando las huellas incluyen cosas que el enunciado no imponía, como ")
+    h.AppendLine("la misma geometría suelta sin restringir o las mismas líneas de construcción raras.<br><br>")
+    h.AppendLine("La <b>secuencia de tipos de operación</b> es el orden de las clases de operación en el árbol. Dos personas ")
+    h.AppendLine("que resuelven la misma pieza por su cuenta suelen llegar a ella en distinto orden, así que una coincidencia ")
+    h.AppendLine("aquí es significativa incluso cuando el resultado es idéntico.")
+    h.AppendLine("</div>")
+
+    h.AppendLine("</body></html>")
+
+    System.IO.File.WriteAllText(ruta, h.ToString(), System.Text.Encoding.UTF8)
+
+End Sub
+
+
+Function Val2(m As System.Collections.Generic.Dictionary(Of String, String), clave As String) As String
+    If m.ContainsKey(clave) Then Return m(clave)
+    Return ""
+End Function

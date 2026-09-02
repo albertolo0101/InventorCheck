@@ -1,0 +1,711 @@
+﻿'=====================================================================
+' Regla:    Higiene_Ensamblaje
+' Objetivo: Revisar un ensamblaje: componentes fijados y grados de
+'           libertad, salud de las restricciones, referencias rotas,
+'           adaptatividad, estructura de lista de materiales y bocetos
+'           o geometría de trabajo a nivel de ensamblaje.
+'
+' Aplica a:  .iam
+' Autor:     Alberto López
+' Añadida:   2026-09
+'
+' Genera un informe HTML. Puede revisar el ensamblaje activo o una
+' selección de archivos sin abrirlos a la vista.
+'
+' Guardar como regla EXTERNA (ver README.md).
+'=====================================================================
+
+Sub Main()
+
+    '------------------------------ OPCIONES --------------------------
+    Dim USAR_DOCUMENTO_ACTIVO As Boolean = True   ' False = pedir archivos con un diálogo (modo lote)
+    Dim ABRIR_INFORME         As Boolean = True
+
+    ' Qué comprobar
+    Dim REV_FIJADOS      As Boolean = True   ' componentes fijados y grados de libertad
+    Dim REV_RESTRICCIONES As Boolean = True  ' salud de restricciones y uniones
+    Dim REV_COMPONENTES  As Boolean = True   ' referencias, supresión, adaptatividad, nombres
+    Dim REV_LISTA        As Boolean = True   ' estructura de lista de materiales
+    Dim REV_BOCETOS      As Boolean = True   ' bocetos y trabajo a nivel de ensamblaje
+    Dim REV_IPROPERTIES  As Boolean = True
+
+    ' Criterios
+    Dim FIJADOS_ESPERADOS As Integer = 1     ' lo normal es exactamente uno; -1 = no comprobar
+    Dim MAX_COMPONENTES_LISTADOS As Integer = 25
+    Dim IPROPERTIES_OBLIGATORIAS As String = "Part Number,Description,Designer"
+    '------------------------------------------------------------------
+
+    ' ---------- lista de archivos ----------
+    Dim rutas As New System.Collections.Generic.List(Of String)
+
+    If USAR_DOCUMENTO_ACTIVO Then
+        Dim oAct As Document = ThisApplication.ActiveDocument
+        If oAct Is Nothing Then
+            MessageBox.Show("No hay ningún documento abierto.", "Higiene de ensamblaje", _
+                            MessageBoxButtons.OK, MessageBoxIcon.Exclamation)
+            Return
+        End If
+        If oAct.DocumentType <> DocumentTypeEnum.kAssemblyDocumentObject Then
+            MessageBox.Show("Esta regla solo se ejecuta sobre ensamblajes (.iam)." & vbCrLf & vbCrLf & _
+                            "Para revisar varias entregas de golpe, ponga USAR_DOCUMENTO_ACTIVO = False.", _
+                            "Higiene de ensamblaje", MessageBoxButtons.OK, MessageBoxIcon.Exclamation)
+            Return
+        End If
+        rutas.Add(oAct.FullFileName)
+    Else
+        Dim ofd As New System.Windows.Forms.OpenFileDialog
+        ofd.Title = "Seleccione los ensamblajes a revisar"
+        ofd.Filter = "Ensamblajes de Inventor (*.iam)|*.iam"
+        ofd.Multiselect = True
+        If ofd.ShowDialog() <> System.Windows.Forms.DialogResult.OK Then Return
+        For Each f As String In ofd.FileNames
+            rutas.Add(f)
+        Next
+    End If
+
+    ' ---------- revisar ----------
+    Dim nombres   As New System.Collections.Generic.List(Of String)
+    Dim datos     As New System.Collections.Generic.List(Of System.Collections.Generic.Dictionary(Of String, String))
+    Dim hallazgos As New System.Collections.Generic.List(Of System.Collections.Generic.List(Of String))
+
+    Dim silencioPrevio As Boolean = ThisApplication.SilentOperation
+    ThisApplication.SilentOperation = True
+
+    Try
+        For Each ruta As String In rutas
+
+            Dim oDoc As Document = BuscarDocAbierto(ruta)
+            Dim loAbrimos As Boolean = False
+
+            If oDoc Is Nothing Then
+                Try
+                    oDoc = ThisApplication.Documents.Open(ruta, False)
+                    loAbrimos = True
+                Catch
+                    oDoc = Nothing
+                End Try
+            End If
+
+            Dim h As New System.Collections.Generic.List(Of String)
+            Dim d As New System.Collections.Generic.Dictionary(Of String, String)
+
+            nombres.Add(System.IO.Path.GetFileName(ruta))
+
+            If oDoc Is Nothing Then
+                Anadir(h, "ALTA", "Archivo", "No se pudo abrir el archivo.")
+                datos.Add(d)
+                hallazgos.Add(h)
+                Continue For
+            End If
+
+            If oDoc.DocumentType <> DocumentTypeEnum.kAssemblyDocumentObject Then
+                Anadir(h, "ALTA", "Archivo", "El archivo no es un ensamblaje de Inventor.")
+            Else
+                RevisarEnsamblaje(oDoc, d, h, _
+                                  REV_FIJADOS, REV_RESTRICCIONES, REV_COMPONENTES, REV_LISTA, _
+                                  REV_BOCETOS, REV_IPROPERTIES, _
+                                  FIJADOS_ESPERADOS, MAX_COMPONENTES_LISTADOS, IPROPERTIES_OBLIGATORIAS)
+            End If
+
+            datos.Add(d)
+            hallazgos.Add(h)
+
+            If loAbrimos Then
+                Try
+                    oDoc.Close(True)
+                Catch
+                End Try
+            End If
+        Next
+    Finally
+        ThisApplication.SilentOperation = silencioPrevio
+    End Try
+
+    ' ---------- informe ----------
+    Dim rutaInforme As String = System.IO.Path.Combine(System.IO.Path.GetTempPath(), _
+                      "HigieneEnsamblaje_" & DateTime.Now.ToString("yyyyMMdd_HHmmss") & ".html")
+
+    EscribirInformeEnsamblaje(rutaInforme, nombres, datos, hallazgos)
+
+    If ABRIR_INFORME Then
+        Try
+            System.Diagnostics.Process.Start(rutaInforme)
+        Catch
+        End Try
+    End If
+
+    Dim totalAlta As Integer = 0
+    For Each h As System.Collections.Generic.List(Of String) In hallazgos
+        totalAlta += ContarSeveridad(h, "ALTA")
+    Next
+
+    MessageBox.Show(nombres.Count & " ensamblaje(s) revisado(s)." & vbCrLf & _
+                    "Incidencias graves: " & totalAlta & vbCrLf & vbCrLf & _
+                    "Informe:" & vbCrLf & rutaInforme, _
+                    "Higiene de ensamblaje", MessageBoxButtons.OK, MessageBoxIcon.Information)
+
+End Sub
+
+
+'=====================================================================
+' Utilidades comunes.
+'=====================================================================
+Sub Anadir(h As System.Collections.Generic.List(Of String), sev As String, cat As String, det As String)
+    h.Add(sev & "|" & cat & "|" & det)
+End Sub
+
+Function ContarSeveridad(h As System.Collections.Generic.List(Of String), sev As String) As Integer
+    Dim n As Integer = 0
+    For Each s As String In h
+        If s.StartsWith(sev & "|") Then n += 1
+    Next
+    Return n
+End Function
+
+Function BuscarDocAbierto(ruta As String) As Document
+    For Each d As Document In ThisApplication.Documents
+        Try
+            If String.Compare(d.FullFileName, ruta, True) = 0 Then Return d
+        Catch
+        End Try
+    Next
+    Return Nothing
+End Function
+
+Function LeerProp(oDoc As Document, nombreConjunto As String, nombreProp As String) As String
+    Try
+        Dim v As Object = oDoc.PropertySets.Item(nombreConjunto).Item(nombreProp).Value
+        If v Is Nothing Then Return ""
+        Return CStr(v).Trim()
+    Catch
+        Return ""
+    End Try
+End Function
+
+Function Esc2(s As String) As String
+    If s Is Nothing Then Return ""
+    s = s.Replace("&", "&amp;")
+    s = s.Replace("<", "&lt;")
+    s = s.Replace(">", "&gt;")
+    Return s
+End Function
+
+
+'=====================================================================
+' Revisión completa de un ensamblaje.
+'=====================================================================
+Sub RevisarEnsamblaje(oDoc As Document, _
+                      d As System.Collections.Generic.Dictionary(Of String, String), _
+                      h As System.Collections.Generic.List(Of String), _
+                      revFijados As Boolean, revRestricciones As Boolean, revComponentes As Boolean, _
+                      revLista As Boolean, revBocetos As Boolean, revIProps As Boolean, _
+                      fijadosEsperados As Integer, maxListados As Integer, ipropsObligatorias As String)
+
+    Dim oDef As AssemblyComponentDefinition = Nothing
+    Try
+        oDef = CType(oDoc, AssemblyDocument).ComponentDefinition
+    Catch
+        Anadir(h, "ALTA", "Archivo", "No se pudo leer la definición del ensamblaje.")
+        Return
+    End Try
+
+    '=================== iProperties ===================
+    d("NumPieza")    = LeerProp(oDoc, "Design Tracking Properties", "Part Number")
+    d("Descripcion") = LeerProp(oDoc, "Design Tracking Properties", "Description")
+    d("Disenador")   = LeerProp(oDoc, "Design Tracking Properties", "Designer")
+
+    If revIProps Then
+        For Each prop As String In ipropsObligatorias.Split(","c)
+            Dim p As String = prop.Trim()
+            If p = "" Then Continue For
+            Dim v As String = LeerProp(oDoc, "Design Tracking Properties", p)
+            If v = "" Then v = LeerProp(oDoc, "Inventor Summary Information", p)
+            If v = "" Then
+                Anadir(h, "MEDIA", "iProperties", "La propiedad <b>" & Esc2(p) & "</b> está vacía.")
+            End If
+        Next
+    End If
+
+    '=================== componentes ===================
+    Dim nComp As Integer = 0
+    Dim nFijados As Integer = 0
+    Dim nSueltos As Integer = 0
+    Dim nSuprimidos As Integer = 0
+    Dim nAdaptativos As Integer = 0
+    Dim nNombreDefecto As Integer = 0
+    Dim nFantasma As Integer = 0
+    Dim nReferencia As Integer = 0
+    Dim nGDLDesconocido As Integer = 0
+
+    Dim listaSueltos As New System.Collections.Generic.List(Of String)
+    Dim listaDefecto As New System.Collections.Generic.List(Of String)
+
+    Try
+        For Each oOcc As ComponentOccurrence In oDef.Occurrences
+
+            nComp += 1
+
+            Dim nom As String = ""
+            Try : nom = oOcc.Name : Catch : End Try
+
+            '---------- referencia rota ----------
+            Dim refRota As Boolean = False
+            Try
+                If oOcc.ReferencedDocumentDescriptor Is Nothing Then
+                    refRota = True
+                Else
+                    Dim oRef As Object = Nothing
+                    Try : oRef = oOcc.ReferencedDocumentDescriptor.ReferencedDocument : Catch : End Try
+                    If oRef Is Nothing Then refRota = True
+                End If
+            Catch
+                refRota = True
+            End Try
+
+            If refRota Then
+                Anadir(h, "ALTA", "Componentes", _
+                       "<b>" & Esc2(nom) & "</b>: falta el archivo al que apunta (referencia rota).")
+                Continue For
+            End If
+
+            '---------- supresión ----------
+            Try
+                If oOcc.Suppressed Then
+                    nSuprimidos += 1
+                    Anadir(h, "MEDIA", "Componentes", "<b>" & Esc2(nom) & "</b> está suprimido.")
+                    Continue For
+                End If
+            Catch
+            End Try
+
+            '---------- fijado / grados de libertad ----------
+            If revFijados Then
+                Dim fijado As Boolean = False
+                Dim leido As Boolean = False
+                Try
+                    fijado = oOcc.Grounded
+                    leido = True
+                Catch
+                End Try
+
+                If leido AndAlso fijado Then
+                    nFijados += 1
+                ElseIf leido Then
+                    ' ¿le quedan grados de libertad?
+                    Dim gdl As Integer = GradosDeLibertad(oOcc)   ' -1 = no se pudo leer
+                    If gdl > 0 Then
+                        nSueltos += 1
+                        If listaSueltos.Count < maxListados Then
+                            listaSueltos.Add(nom & " (" & gdl & " GDL)")
+                        End If
+                    ElseIf gdl < 0 Then
+                        nGDLDesconocido += 1
+                    End If
+                End If
+            End If
+
+            '---------- adaptatividad ----------
+            Try
+                If oOcc.Adaptive Then
+                    nAdaptativos += 1
+                    Anadir(h, "MEDIA", "Adaptatividad", _
+                           "<b>" & Esc2(nom) & "</b> es adaptativo. Rara vez es intencionado en una entrega.")
+                End If
+            Catch
+            End Try
+
+            '---------- estructura de lista de materiales ----------
+            If revLista Then
+                Dim est As String = ""
+                Try : est = oOcc.BOMStructure.ToString() : Catch : End Try
+                If est.Contains("Phantom") Then
+                    nFantasma += 1
+                ElseIf est.Contains("Reference") Then
+                    nReferencia += 1
+                End If
+            End If
+
+            '---------- nombre por defecto ----------
+            If revComponentes AndAlso EsNombrePorDefecto(nom) Then
+                nNombreDefecto += 1
+                If listaDefecto.Count < maxListados Then listaDefecto.Add(nom)
+            End If
+
+        Next
+    Catch
+    End Try
+
+    d("Componentes") = CStr(nComp)
+    d("Fijados") = CStr(nFijados)
+    d("Sueltos") = CStr(nSueltos)
+
+    '---------- conclusiones sobre fijados ----------
+    If revFijados Then
+        If fijadosEsperados >= 0 AndAlso nFijados <> fijadosEsperados Then
+            If nFijados = 0 Then
+                Anadir(h, "ALTA", "Fijación", _
+                       "Ningún componente está fijado. Todo el ensamblaje puede desplazarse.")
+            Else
+                Anadir(h, "MEDIA", "Fijación", _
+                       "Hay <b>" & nFijados & "</b> componentes fijados y lo esperado es " & _
+                       fijadosEsperados & ". Fijar de más suele tapar restricciones que faltan.")
+            End If
+        End If
+
+        If nSueltos > 0 Then
+            Anadir(h, "ALTA", "Grados de libertad", _
+                   nSueltos & " componente(s) conservan grados de libertad: " & _
+                   Esc2(String.Join(", ", listaSueltos.ToArray())) & _
+                   IIf(nSueltos > listaSueltos.Count, " ... y " & (nSueltos - listaSueltos.Count) & " más", "") & ".")
+        End If
+
+        If nGDLDesconocido > 0 Then
+            Anadir(h, "INFO", "Grados de libertad", _
+                   "En " & nGDLDesconocido & " componente(s) no se pudieron leer los grados de libertad; " & _
+                   "compruébelos con Ver > Grados de libertad.")
+        End If
+    End If
+
+    If nNombreDefecto > 0 Then
+        Anadir(h, "INFO", "Nombres", _
+               nNombreDefecto & " componente(s) conservan el nombre del archivo sin más: " & _
+               Esc2(String.Join(", ", listaDefecto.ToArray())) & ".")
+    End If
+
+    If revLista Then
+        d("Fantasma") = CStr(nFantasma)
+        d("Referencia") = CStr(nReferencia)
+        If nFantasma > 0 Then
+            Anadir(h, "MEDIA", "Lista de materiales", _
+                   nFantasma & " componente(s) marcados como <b>fantasma</b>: no saldrán en la lista de piezas.")
+        End If
+        If nReferencia > 0 Then
+            Anadir(h, "MEDIA", "Lista de materiales", _
+                   nReferencia & " componente(s) marcados como <b>referencia</b>: no cuentan en la lista de piezas.")
+        End If
+
+        ' ¿está habilitada la vista estructurada de la lista de materiales?
+        Try
+            If Not oDef.BOM.StructuredViewEnabled Then
+                Anadir(h, "INFO", "Lista de materiales", _
+                       "La vista estructurada de la lista de materiales no está habilitada.")
+            End If
+        Catch
+        End Try
+    End If
+
+    If nComp = 0 Then
+        Anadir(h, "ALTA", "Componentes", "El ensamblaje no contiene ningún componente.")
+    End If
+
+    '=================== restricciones ===================
+    Dim nRestr As Integer = 0
+    Dim nRestrMal As Integer = 0
+
+    If revRestricciones Then
+        Try
+            For Each oCon As AssemblyConstraint In oDef.Constraints
+                nRestr += 1
+
+                Dim nomC As String = ""
+                Try : nomC = oCon.Name : Catch : End Try
+
+                Dim salud As String = ""
+                Try : salud = oCon.HealthStatus.ToString() : Catch : End Try
+
+                If salud.Contains("Sick") OrElse salud.Contains("InError") Then
+                    nRestrMal += 1
+                    Anadir(h, "ALTA", "Restricciones", _
+                           "<b>" & Esc2(nomC) & "</b> está enferma: el ensamblaje no resuelve.")
+                ElseIf salud.Contains("Warning") Then
+                    nRestrMal += 1
+                    Anadir(h, "MEDIA", "Restricciones", _
+                           "<b>" & Esc2(nomC) & "</b> da advertencia (suele ser redundante).")
+                ElseIf salud.Contains("Suppressed") Then
+                    Anadir(h, "MEDIA", "Restricciones", "<b>" & Esc2(nomC) & "</b> está suprimida.")
+                End If
+
+                Try
+                    If oCon.Suppressed AndAlso Not salud.Contains("Suppressed") Then
+                        Anadir(h, "MEDIA", "Restricciones", "<b>" & Esc2(nomC) & "</b> está suprimida.")
+                    End If
+                Catch
+                End Try
+            Next
+        Catch
+        End Try
+
+        ' uniones (Joints), si la versión las tiene.
+        ' En enlace tardío: en versiones antiguas la colección no existe y así
+        ' falla en ejecución (capturado) en lugar de impedir compilar la regla.
+        Try
+            Dim oDefObj As Object = oDef
+            For Each oJoint As Object In oDefObj.Joints
+                nRestr += 1
+                Dim nomJ As String = ""
+                Try : nomJ = oJoint.Name : Catch : End Try
+                Dim saludJ As String = ""
+                Try : saludJ = oJoint.HealthStatus.ToString() : Catch : End Try
+                If saludJ.Contains("Sick") OrElse saludJ.Contains("InError") Then
+                    nRestrMal += 1
+                    Anadir(h, "ALTA", "Restricciones", "La unión <b>" & Esc2(nomJ) & "</b> está enferma.")
+                ElseIf saludJ.Contains("Suppressed") Then
+                    Anadir(h, "MEDIA", "Restricciones", "La unión <b>" & Esc2(nomJ) & "</b> está suprimida.")
+                End If
+            Next
+        Catch
+        End Try
+    End If
+
+    d("Restricciones") = CStr(nRestr)
+
+    If revRestricciones AndAlso nComp > 1 AndAlso nRestr = 0 Then
+        Anadir(h, "ALTA", "Restricciones", _
+               "El ensamblaje tiene " & nComp & " componentes y ninguna restricción.")
+    End If
+
+    '=================== bocetos y trabajo del ensamblaje ===================
+    Dim nBoc As Integer = 0
+    If revBocetos Then
+        Try
+            For Each oSk As PlanarSketch In oDef.Sketches
+                nBoc += 1
+
+                Dim nomB As String = ""
+                Try : nomB = oSk.Name : Catch : End Try
+
+                Dim nEnt As Integer = 0
+                Try
+                    For Each oEnt As Object In oSk.SketchEntities
+                        nEnt += 1
+                    Next
+                Catch
+                End Try
+
+                If nEnt = 0 Then
+                    Anadir(h, "MEDIA", "Bocetos", _
+                           "<b>" & Esc2(nomB) & "</b> es un boceto de ensamblaje vacío.")
+                Else
+                    Dim st As Integer = -1
+                    Try : st = CInt(oSk.ConstraintStatus) : Catch : End Try
+                    If st <> ConstraintStatusEnum.kFullyConstrainedConstraintStatus AndAlso st <> -1 Then
+                        Anadir(h, "MEDIA", "Bocetos", _
+                               "<b>" & Esc2(nomB) & "</b> (boceto de ensamblaje) no está totalmente restringido.")
+                    End If
+                End If
+            Next
+        Catch
+        End Try
+
+        ' geometría de trabajo visible creada por el alumno
+        Dim nTrabajoVisible As Integer = 0
+        Dim listaTrabajo As New System.Text.StringBuilder
+        RecorrerTrabajo(oDef.WorkPlanes, nTrabajoVisible, listaTrabajo)
+        RecorrerTrabajo(oDef.WorkAxes, nTrabajoVisible, listaTrabajo)
+        RecorrerTrabajo(oDef.WorkPoints, nTrabajoVisible, listaTrabajo)
+
+        If nTrabajoVisible > 0 Then
+            Anadir(h, "MEDIA", "Geometría de trabajo", _
+                   nTrabajoVisible & " elemento(s) de trabajo del ensamblaje siguen visibles: " & _
+                   Esc2(listaTrabajo.ToString().TrimEnd(" "c, ","c)) & ".")
+        End If
+    End If
+    d("Bocetos") = CStr(nBoc)
+
+    '=================== estado general ===================
+    Try
+        If oDoc.RequiresUpdate Then
+            Anadir(h, "ALTA", "Actualización", "El ensamblaje está desactualizado: falta actualizar.")
+        End If
+    Catch
+    End Try
+
+End Sub
+
+
+'=====================================================================
+' Grados de libertad que le quedan a un componente.
+' Se llama en enlace tardío a propósito: si la firma de
+' GetDegreesOfFreedom cambia entre versiones, esto falla en tiempo de
+' ejecución (y se captura) en lugar de impedir que la regla compile.
+' Devuelve -1 si no se pudo leer.
+'=====================================================================
+Function GradosDeLibertad(oOcc As Object) As Integer
+    Try
+        Dim nTras As Integer = 0
+        Dim nRot As Integer = 0
+        Dim vTras As Object = Nothing
+        Dim vRot As Object = Nothing
+        Dim centro As Object = Nothing
+
+        Dim o As Object = oOcc
+        o.GetDegreesOfFreedom(nTras, vTras, nRot, vRot, centro)
+
+        Return nTras + nRot
+    Catch
+        Return -1
+    End Try
+End Function
+
+
+'=====================================================================
+' "Pieza:1" -> nombre por defecto (el del archivo con el sufijo de
+' aparición). Es lo normal, así que solo se informa.
+'=====================================================================
+Function EsNombrePorDefecto(nombre As String) As Boolean
+    If nombre Is Nothing OrElse nombre = "" Then Return False
+
+    Dim pos As Integer = nombre.LastIndexOf(":"c)
+    If pos <= 0 OrElse pos = nombre.Length - 1 Then Return False
+
+    Dim sufijo As String = nombre.Substring(pos + 1)
+    For Each c As Char In sufijo
+        If Not Char.IsDigit(c) Then Return False
+    Next
+
+    Return True
+End Function
+
+
+'=====================================================================
+' Elementos de trabajo visibles creados por el usuario (no los del origen).
+'=====================================================================
+Sub RecorrerTrabajo(coleccion As Object, ByRef nVisibles As Integer, lista As System.Text.StringBuilder)
+    Dim i As Integer = 0
+    Try
+        For Each oWG As Object In coleccion
+            i += 1
+            Try
+                If Not oWG.Visible Then Continue For
+            Catch
+                Continue For
+            End Try
+
+            Dim esOrigen As Boolean = (i <= 3)
+            Try
+                esOrigen = oWG.IsCoordinateSystemElement
+            Catch
+            End Try
+            If esOrigen Then Continue For
+
+            nVisibles += 1
+            Try : lista.Append(oWG.Name & ", ") : Catch : End Try
+        Next
+    Catch
+    End Try
+End Sub
+
+
+'=====================================================================
+' Informe HTML.
+'=====================================================================
+Sub EscribirInformeEnsamblaje(ruta As String, _
+                              nombres As System.Collections.Generic.List(Of String), _
+                              datos As System.Collections.Generic.List(Of System.Collections.Generic.Dictionary(Of String, String)), _
+                              hallazgos As System.Collections.Generic.List(Of System.Collections.Generic.List(Of String)))
+
+    Dim h As New System.Text.StringBuilder
+
+    h.AppendLine("<html><head><meta charset='utf-8'><title>Higiene de ensamblaje</title><style>")
+    h.AppendLine("body{font-family:Segoe UI,Arial,sans-serif;font-size:13px;margin:24px;color:#222}")
+    h.AppendLine("h1{font-size:20px} h2{font-size:16px;margin-top:28px;border-bottom:1px solid #ccc;padding-bottom:4px}")
+    h.AppendLine("table{border-collapse:collapse;width:100%;margin-top:8px}")
+    h.AppendLine("th,td{border:1px solid #ccc;padding:5px 7px;text-align:left;vertical-align:top}")
+    h.AppendLine("th{background:#eee}")
+    h.AppendLine("tr.alta td{background:#ffd6d6} tr.media td{background:#fff0cc} tr.info td{background:#f4f4f4}")
+    h.AppendLine("td.sev{font-weight:bold;white-space:nowrap;width:70px}")
+    h.AppendLine(".ok{color:#177245;font-weight:bold}")
+    h.AppendLine(".nota{background:#f0f4ff;border-left:4px solid #4a6fd0;padding:10px 14px;margin-top:18px}")
+    h.AppendLine("</style></head><body>")
+
+    h.AppendLine("<h1>Higiene de ensamblaje</h1>")
+    h.AppendLine("<p>" & nombres.Count & " documento(s) &middot; generado el " & Esc2(CStr(DateTime.Now)) & "</p>")
+
+    '---------------- resumen ----------------
+    h.AppendLine("<h2>Resumen</h2>")
+    h.AppendLine("<table><tr><th>Archivo</th><th>Graves</th><th>Descuidos</th><th>Avisos</th>" & _
+                 "<th>Componentes</th><th>Fijados</th><th>Con GDL</th><th>Restricciones</th></tr>")
+    For i As Integer = 0 To nombres.Count - 1
+        Dim d As System.Collections.Generic.Dictionary(Of String, String) = datos(i)
+        Dim nA As Integer = ContarSeveridad(hallazgos(i), "ALTA")
+        Dim nM As Integer = ContarSeveridad(hallazgos(i), "MEDIA")
+        Dim nI As Integer = ContarSeveridad(hallazgos(i), "INFO")
+        Dim cls As String = "info"
+        If nA > 0 Then
+            cls = "alta"
+        ElseIf nM > 0 Then
+            cls = "media"
+        End If
+        h.AppendLine("<tr class='" & cls & "'><td>" & Esc2(nombres(i)) & "</td>" & _
+                     "<td>" & nA & "</td><td>" & nM & "</td><td>" & nI & "</td>" & _
+                     "<td>" & Esc2(Val3(d, "Componentes")) & "</td>" & _
+                     "<td>" & Esc2(Val3(d, "Fijados")) & "</td>" & _
+                     "<td>" & Esc2(Val3(d, "Sueltos")) & "</td>" & _
+                     "<td>" & Esc2(Val3(d, "Restricciones")) & "</td></tr>")
+    Next
+    h.AppendLine("</table>")
+
+    '---------------- detalle ----------------
+    For i As Integer = 0 To nombres.Count - 1
+        Dim d As System.Collections.Generic.Dictionary(Of String, String) = datos(i)
+
+        h.AppendLine("<h2>" & Esc2(nombres(i)) & "</h2>")
+
+        h.AppendLine("<table><tr><th>Nº de pieza</th><th>Descripción</th><th>Diseñador</th>" & _
+                     "<th>Bocetos de ensamblaje</th><th>Fantasma</th><th>Referencia</th></tr>")
+        h.AppendLine("<tr><td>" & Esc2(Val3(d, "NumPieza")) & "</td>" & _
+                     "<td>" & Esc2(Val3(d, "Descripcion")) & "</td>" & _
+                     "<td>" & Esc2(Val3(d, "Disenador")) & "</td>" & _
+                     "<td>" & Esc2(Val3(d, "Bocetos")) & "</td>" & _
+                     "<td>" & Esc2(Val3(d, "Fantasma")) & "</td>" & _
+                     "<td>" & Esc2(Val3(d, "Referencia")) & "</td></tr></table>")
+
+        Dim lista As System.Collections.Generic.List(Of String) = hallazgos(i)
+        If lista.Count = 0 Then
+            h.AppendLine("<p class='ok'>Sin incidencias.</p>")
+            Continue For
+        End If
+
+        h.AppendLine("<table><tr><th>Severidad</th><th>Categoría</th><th>Detalle</th></tr>")
+        EscribirFilas(h, lista, "ALTA", "alta")
+        EscribirFilas(h, lista, "MEDIA", "media")
+        EscribirFilas(h, lista, "INFO", "info")
+        h.AppendLine("</table>")
+    Next
+
+    '---------------- cómo leer esto ----------------
+    h.AppendLine("<div class='nota'><b>Cómo leer esto</b><br><br>")
+    h.AppendLine("Un ensamblaje bien resuelto tiene <b>exactamente un componente fijado</b> y ninguno con grados de ")
+    h.AppendLine("libertad. Fijar varios componentes es el atajo habitual para que el conjunto <i>parezca</i> montado ")
+    h.AppendLine("sin poner las restricciones: por eso se avisa aunque no quede nada suelto.<br><br>")
+    h.AppendLine("Las <b>advertencias en restricciones</b> suelen ser restricciones redundantes. No impiden resolver el ")
+    h.AppendLine("ensamblaje, pero indican que se han ido añadiendo restricciones hasta que algo encajó.<br><br>")
+    h.AppendLine("<b>Fantasma</b> y <b>referencia</b> son estructuras de lista de materiales que sacan al componente de ")
+    h.AppendLine("la lista de piezas. Si el enunciado pedía una lista completa, cambian el resultado.<br><br>")
+    h.AppendLine("Los <b>grados de libertad</b> se leen con GetDegreesOfFreedom, cuya disponibilidad varía entre ")
+    h.AppendLine("versiones. Si aparecen como no leídos, use Ver &gt; Grados de libertad sobre el ensamblaje abierto.")
+    h.AppendLine("</div>")
+
+    h.AppendLine("</body></html>")
+
+    System.IO.File.WriteAllText(ruta, h.ToString(), System.Text.Encoding.UTF8)
+
+End Sub
+
+
+Sub EscribirFilas(h As System.Text.StringBuilder, _
+                  lista As System.Collections.Generic.List(Of String), _
+                  sev As String, cls As String)
+    For Each s As String In lista
+        If Not s.StartsWith(sev & "|") Then Continue For
+        Dim partes() As String = s.Split(New Char() {"|"c}, 3)
+        h.AppendLine("<tr class='" & cls & "'><td class='sev'>" & partes(0) & "</td><td>" & _
+                     partes(1) & "</td><td>" & partes(2) & "</td></tr>")
+    Next
+End Sub
+
+
+Function Val3(d As System.Collections.Generic.Dictionary(Of String, String), clave As String) As String
+    If d.ContainsKey(clave) Then Return d(clave)
+    Return ""
+End Function

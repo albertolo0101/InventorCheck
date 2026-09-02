@@ -1,0 +1,57 @@
+﻿'=====================================================================
+' Regla:    <Nombre_De_La_Regla>
+' Objetivo: <una línea: qué comprueba y por qué importa>
+'
+' Aplica a:  <.ipt / .iam / .idw>
+' Autor:     <su nombre>
+' Añadida:   <AAAA-MM>
+'
+' Guardar como regla EXTERNA (ver README.md).
+'=====================================================================
+
+Sub Main()
+
+    '------------------------------ OPCIONES --------------------------
+    ' Todo lo que un compañero pueda querer ajustar va aquí arriba, con
+    ' su comentario. Nada de números mágicos escondidos en el código.
+    Dim MAX_LINEAS As Integer = 40      ' máximo de elementos listados en el diálogo
+    '------------------------------------------------------------------
+
+    ' --- 1. obtener el documento y rechazarlo con educación si no es el tipo correcto
+    Dim oDoc As Document = ThisApplication.ActiveDocument
+
+    If oDoc Is Nothing Then
+        MessageBox.Show("No hay ningún documento que revisar.", "<Nombre_De_La_Regla>", _
+                        MessageBoxButtons.OK, MessageBoxIcon.Exclamation)
+        Return
+    End If
+
+    If oDoc.DocumentType <> DocumentTypeEnum.kPartDocumentObject Then
+        MessageBox.Show("Esta regla solo se ejecuta sobre piezas (.ipt).", "<Nombre_De_La_Regla>", _
+                        MessageBoxButtons.OK, MessageBoxIcon.Exclamation)
+        Return
+    End If
+
+    ' --- 2. recoger hallazgos (nunca pararse en el primero)
+    Dim sb    As New System.Text.StringBuilder
+    Dim total As Integer = 0
+    Dim nMal  As Integer = 0
+
+    ' TODO: aquí va su comprobación.
+    ' Envuelva en Try / Catch todo lo que toque la API de Inventor: un solo
+    ' documento raro no puede tumbar la revisión de una carpeta entera.
+
+    ' --- 3. informe: diga qué se ha revisado, no solo qué ha fallado
+    Dim titulo As String = "<Nombre_De_La_Regla> - " & oDoc.DisplayName
+
+    If nMal = 0 Then
+        MessageBox.Show("Todo correcto." & vbCrLf & vbCrLf & _
+                        "Elementos evaluados : " & total, _
+                        titulo, MessageBoxButtons.OK, MessageBoxIcon.Information)
+    Else
+        MessageBox.Show(nMal & " de " & total & " elementos necesitan atención:" & vbCrLf & vbCrLf & _
+                        sb.ToString(), _
+                        titulo, MessageBoxButtons.OK, MessageBoxIcon.Warning)
+    End If
+
+End Sub

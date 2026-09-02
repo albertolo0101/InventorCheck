@@ -1,0 +1,894 @@
+﻿'=====================================================================
+' Regla:    Higiene_Pieza
+' Objetivo: Revisar de una pasada todo lo que normalmente se mira a ojo
+'           en una pieza: bocetos, geometría de trabajo, operaciones,
+'           material, iProperties, unidades y parámetros.
+'
+' Aplica a:  .ipt
+' Autor:     Alberto López
+' Añadida:   2026-09
+'
+' Genera un informe HTML. Puede revisar la pieza activa o una selección
+' de archivos (una carpeta de entregas) sin abrirlos a la vista.
+'
+' Guardar como regla EXTERNA (ver README.md).
+'=====================================================================
+
+Sub Main()
+
+    '------------------------------ OPCIONES --------------------------
+    Dim USAR_DOCUMENTO_ACTIVO As Boolean = True   ' False = pedir archivos con un diálogo (modo lote)
+    Dim ABRIR_INFORME         As Boolean = True   ' abrir el informe HTML al terminar
+
+    ' Qué comprobar
+    Dim REV_BOCETOS       As Boolean = True   ' vacíos, sin restringir, restricciones Fijar, cotas de referencia
+    Dim REV_NO_CONSUMIDOS As Boolean = True   ' bocetos que no usa ninguna operación
+    Dim REV_TRABAJO       As Boolean = True   ' planos / ejes / puntos de trabajo visibles
+    Dim REV_OPERACIONES   As Boolean = True   ' estado de salud y nombres por defecto
+    Dim REV_MATERIAL      As Boolean = True   ' material genérico y anulaciones de apariencia
+    Dim REV_IPROPERTIES   As Boolean = True   ' iProperties obligatorias vacías
+    Dim REV_UNIDADES      As Boolean = True   ' unidades del documento
+    Dim REV_ADAPTATIVO    As Boolean = True   ' adaptatividad olvidada
+    Dim REV_PARAMETROS    As Boolean = True   ' parámetros de usuario sin usar
+    Dim REV_APARIENCIA_CARAS As Boolean = False  ' lento en piezas grandes: revisa cara por cara
+
+    ' Criterios
+    Dim UNIDAD_LONGITUD_ESPERADA As String = "mm"   ' "" = no comprobar
+    Dim IPROPERTIES_OBLIGATORIAS As String = "Part Number,Description,Designer"
+    Dim MATERIALES_GENERICOS     As String = "Genérico,Generic,Predeterminado,Default,Sin especificar"
+
+    ' Nombres por defecto. Añada aquí los prefijos de su idioma de Inventor.
+    Dim PREFIJOS_DEFECTO As String = _
+        "Extrusión,Revolución,Empalme,Chaflán,Agujero,Vaciado,Nervio,Barrido,Solevación," & _
+        "Espira,Rosca,Matriz rectangular,Matriz circular,Simetría,División,Inclinación," & _
+        "Combinar,Estampar,Grabado,Boceto,Plano de trabajo,Eje de trabajo,Punto de trabajo," & _
+        "Extrusion,Revolution,Fillet,Chamfer,Hole,Shell,Rib,Sweep,Loft,Coil,Thread," & _
+        "Rectangular Pattern,Circular Pattern,Mirror,Split,Draft,Combine,Emboss,Decal," & _
+        "Sketch,Work Plane,Work Axis,Work Point"
+    '------------------------------------------------------------------
+
+    ' ---------- construir la lista de archivos a revisar ----------
+    Dim rutas As New System.Collections.Generic.List(Of String)
+
+    If USAR_DOCUMENTO_ACTIVO Then
+        Dim oAct As Document = ThisApplication.ActiveDocument
+        If oAct Is Nothing Then
+            MessageBox.Show("No hay ningún documento abierto.", "Higiene de pieza", _
+                            MessageBoxButtons.OK, MessageBoxIcon.Exclamation)
+            Return
+        End If
+        If oAct.DocumentType <> DocumentTypeEnum.kPartDocumentObject Then
+            MessageBox.Show("Esta regla solo se ejecuta sobre piezas (.ipt)." & vbCrLf & vbCrLf & _
+                            "Para revisar varias entregas de golpe, ponga USAR_DOCUMENTO_ACTIVO = False.", _
+                            "Higiene de pieza", MessageBoxButtons.OK, MessageBoxIcon.Exclamation)
+            Return
+        End If
+        rutas.Add(oAct.FullFileName)
+    Else
+        Dim ofd As New System.Windows.Forms.OpenFileDialog
+        ofd.Title = "Seleccione las piezas a revisar"
+        ofd.Filter = "Piezas de Inventor (*.ipt)|*.ipt"
+        ofd.Multiselect = True
+        If ofd.ShowDialog() <> System.Windows.Forms.DialogResult.OK Then Return
+        For Each f As String In ofd.FileNames
+            rutas.Add(f)
+        Next
+    End If
+
+    ' ---------- revisar ----------
+    Dim nombres  As New System.Collections.Generic.List(Of String)
+    Dim datos    As New System.Collections.Generic.List(Of System.Collections.Generic.Dictionary(Of String, String))
+    Dim hallazgos As New System.Collections.Generic.List(Of System.Collections.Generic.List(Of String))
+
+    Dim silencioPrevio As Boolean = ThisApplication.SilentOperation
+    ThisApplication.SilentOperation = True
+
+    Try
+        For Each ruta As String In rutas
+
+            Dim oDoc As Document = BuscarDocAbierto(ruta)
+            Dim loAbrimos As Boolean = False
+
+            If oDoc Is Nothing Then
+                Try
+                    oDoc = ThisApplication.Documents.Open(ruta, False)
+                    loAbrimos = True
+                Catch
+                    oDoc = Nothing
+                End Try
+            End If
+
+            Dim h As New System.Collections.Generic.List(Of String)
+            Dim d As New System.Collections.Generic.Dictionary(Of String, String)
+
+            nombres.Add(System.IO.Path.GetFileName(ruta))
+
+            If oDoc Is Nothing Then
+                Anadir(h, "ALTA", "Archivo", "No se pudo abrir el archivo.")
+                datos.Add(d)
+                hallazgos.Add(h)
+                Continue For
+            End If
+
+            RevisarPieza(oDoc, d, h, _
+                         REV_BOCETOS, REV_NO_CONSUMIDOS, REV_TRABAJO, REV_OPERACIONES, _
+                         REV_MATERIAL, REV_IPROPERTIES, REV_UNIDADES, REV_ADAPTATIVO, _
+                         REV_PARAMETROS, REV_APARIENCIA_CARAS, _
+                         UNIDAD_LONGITUD_ESPERADA, IPROPERTIES_OBLIGATORIAS, _
+                         MATERIALES_GENERICOS, PREFIJOS_DEFECTO)
+
+            datos.Add(d)
+            hallazgos.Add(h)
+
+            If loAbrimos Then
+                Try
+                    oDoc.Close(True)      ' cerrar sin guardar: nunca tocamos la entrega
+                Catch
+                End Try
+            End If
+        Next
+    Finally
+        ThisApplication.SilentOperation = silencioPrevio
+    End Try
+
+    ' ---------- informe ----------
+    Dim rutaInforme As String = System.IO.Path.Combine(System.IO.Path.GetTempPath(), _
+                      "HigienePieza_" & DateTime.Now.ToString("yyyyMMdd_HHmmss") & ".html")
+
+    EscribirInformePieza(rutaInforme, nombres, datos, hallazgos)
+
+    If ABRIR_INFORME Then
+        Try
+            System.Diagnostics.Process.Start(rutaInforme)
+        Catch
+        End Try
+    End If
+
+    Dim totalAlta As Integer = 0
+    For Each h As System.Collections.Generic.List(Of String) In hallazgos
+        totalAlta += ContarSeveridad(h, "ALTA")
+    Next
+
+    MessageBox.Show(nombres.Count & " pieza(s) revisada(s)." & vbCrLf & _
+                    "Incidencias graves: " & totalAlta & vbCrLf & vbCrLf & _
+                    "Informe:" & vbCrLf & rutaInforme, _
+                    "Higiene de pieza", MessageBoxButtons.OK, MessageBoxIcon.Information)
+
+End Sub
+
+
+'=====================================================================
+' Un hallazgo se guarda como "SEVERIDAD|CATEGORÍA|DETALLE".
+' Severidades: ALTA (hay que corregirlo), MEDIA (descuido), INFO (dato).
+'=====================================================================
+Sub Anadir(h As System.Collections.Generic.List(Of String), sev As String, cat As String, det As String)
+    h.Add(sev & "|" & cat & "|" & det)
+End Sub
+
+Function ContarSeveridad(h As System.Collections.Generic.List(Of String), sev As String) As Integer
+    Dim n As Integer = 0
+    For Each s As String In h
+        If s.StartsWith(sev & "|") Then n += 1
+    Next
+    Return n
+End Function
+
+Function BuscarDocAbierto(ruta As String) As Document
+    For Each d As Document In ThisApplication.Documents
+        Try
+            If String.Compare(d.FullFileName, ruta, True) = 0 Then Return d
+        Catch
+        End Try
+    Next
+    Return Nothing
+End Function
+
+Function LeerProp(oDoc As Document, nombreConjunto As String, nombreProp As String) As String
+    Try
+        Dim v As Object = oDoc.PropertySets.Item(nombreConjunto).Item(nombreProp).Value
+        If v Is Nothing Then Return ""
+        Return CStr(v).Trim()
+    Catch
+        Return ""
+    End Try
+End Function
+
+
+'=====================================================================
+' Revisión completa de una pieza.
+'=====================================================================
+Sub RevisarPieza(oDoc As Document, _
+                 d As System.Collections.Generic.Dictionary(Of String, String), _
+                 h As System.Collections.Generic.List(Of String), _
+                 revBocetos As Boolean, revNoConsumidos As Boolean, revTrabajo As Boolean, _
+                 revOperaciones As Boolean, revMaterial As Boolean, revIProps As Boolean, _
+                 revUnidades As Boolean, revAdaptativo As Boolean, revParametros As Boolean, _
+                 revAparienciaCaras As Boolean, _
+                 unidadEsperada As String, ipropsObligatorias As String, _
+                 materialesGenericos As String, prefijosDefecto As String)
+
+    Dim oDef As PartComponentDefinition = Nothing
+    Try
+        oDef = CType(oDoc, PartDocument).ComponentDefinition
+    Catch
+        Anadir(h, "ALTA", "Archivo", "No se pudo leer la definición de la pieza.")
+        Return
+    End Try
+
+    ' Acceso en enlace tardío para lo que no está en la interfaz Document:
+    ' así una propiedad ausente falla en ejecución (y se captura) en lugar
+    ' de impedir que compile la regla entera.
+    Dim oDocObj As Object = oDoc
+
+    '=================== unidades ===================
+    Dim unidad As String = ""
+    Try
+        unidad = TextoUnidad(oDoc.UnitsOfMeasure.LengthUnits.ToString())
+    Catch
+    End Try
+    d("Unidades") = unidad
+
+    If revUnidades AndAlso unidadEsperada <> "" AndAlso unidad <> "" Then
+        If String.Compare(unidad, unidadEsperada, True) <> 0 Then
+            Anadir(h, "ALTA", "Unidades", _
+                   "La pieza está en <b>" & unidad & "</b> y se esperaba <b>" & unidadEsperada & _
+                   "</b>. Suele indicar una plantilla distinta a la de clase.")
+        End If
+    End If
+
+    '=================== iProperties ===================
+    d("NumPieza")    = LeerProp(oDoc, "Design Tracking Properties", "Part Number")
+    d("Descripcion") = LeerProp(oDoc, "Design Tracking Properties", "Description")
+    d("Disenador")   = LeerProp(oDoc, "Design Tracking Properties", "Designer")
+    d("Autor")       = LeerProp(oDoc, "Inventor Summary Information", "Author")
+    d("Titulo")      = LeerProp(oDoc, "Inventor Summary Information", "Title")
+
+    If revIProps Then
+        For Each prop As String In ipropsObligatorias.Split(","c)
+            Dim p As String = prop.Trim()
+            If p = "" Then Continue For
+            Dim v As String = LeerProp(oDoc, "Design Tracking Properties", p)
+            If v = "" Then v = LeerProp(oDoc, "Inventor Summary Information", p)
+            If v = "" Then
+                Anadir(h, "MEDIA", "iProperties", "La propiedad <b>" & Esc2(p) & "</b> está vacía.")
+            End If
+        Next
+    End If
+
+    '=================== material y apariencia ===================
+    Dim material As String = ""
+    Try
+        material = oDef.Material.DisplayName
+    Catch
+        Try
+            material = oDocObj.ActiveMaterial.DisplayName
+        Catch
+        End Try
+    End Try
+    d("Material") = material
+
+    Dim apariencia As String = ""
+    Try
+        apariencia = oDocObj.ActiveAppearance.DisplayName
+    Catch
+    End Try
+    d("Apariencia") = apariencia
+
+    If revMaterial Then
+        If material = "" Then
+            Anadir(h, "MEDIA", "Material", "No se pudo leer el material asignado.")
+        Else
+            For Each g As String In materialesGenericos.Split(","c)
+                If g.Trim() <> "" AndAlso String.Compare(material, g.Trim(), True) = 0 Then
+                    Anadir(h, "MEDIA", "Material", _
+                           "El material sigue siendo <b>" & Esc2(material) & "</b>: no se ha asignado ninguno.")
+                    Exit For
+                End If
+            Next
+        End If
+
+        ' anulaciones de apariencia a nivel de sólido
+        Dim nAnulSolido As Integer = 0
+        Try
+            For Each oBody As SurfaceBody In oDef.SurfaceBodies
+                Try
+                    Dim ab As String = oBody.Appearance.DisplayName
+                    If apariencia <> "" AndAlso ab <> "" AndAlso ab <> apariencia Then nAnulSolido += 1
+                Catch
+                End Try
+            Next
+        Catch
+        End Try
+        If nAnulSolido > 0 Then
+            Anadir(h, "INFO", "Apariencia", _
+                   nAnulSolido & " sólido(s) con la apariencia anulada respecto a la de la pieza (" & _
+                   Esc2(apariencia) & ").")
+        End If
+
+        ' anulaciones cara a cara (opcional: lento)
+        If revAparienciaCaras Then
+            Dim nAnulCara As Integer = 0
+            Try
+                For Each oBody As SurfaceBody In oDef.SurfaceBodies
+                    For Each oFace As Face In oBody.Faces
+                        Try
+                            If oFace.Appearance IsNot Nothing Then
+                                If oFace.Appearance.DisplayName <> apariencia Then nAnulCara += 1
+                            End If
+                        Catch
+                        End Try
+                    Next
+                Next
+            Catch
+            End Try
+            If nAnulCara > 0 Then
+                Anadir(h, "MEDIA", "Apariencia", _
+                       nAnulCara & " cara(s) con la apariencia anulada a mano.")
+            End If
+        End If
+    End If
+
+    '=================== adaptatividad ===================
+    If revAdaptativo Then
+        Try
+            If oDef.IsAdaptive Then
+                Anadir(h, "MEDIA", "Adaptatividad", _
+                       "La pieza está marcada como adaptativa. Suele ser un resto de trabajo en contexto.")
+            End If
+        Catch
+        End Try
+    End If
+
+    '=================== bocetos ===================
+    Dim nBocetos As Integer = 0
+    Dim nBocetos3D As Integer = 0
+
+    If revBocetos Then
+        Try
+            For Each oSk As PlanarSketch In oDef.Sketches
+                nBocetos += 1
+                RevisarBoceto(oDoc, oSk, oSk.SketchEntities, "2D", h, revNoConsumidos, prefijosDefecto)
+            Next
+        Catch
+        End Try
+        Try
+            For Each oSk3 As Sketch3D In oDef.Sketches3D
+                nBocetos3D += 1
+                RevisarBoceto(oDoc, oSk3, oSk3.SketchEntities3D, "3D", h, revNoConsumidos, prefijosDefecto)
+            Next
+        Catch
+        End Try
+    End If
+    d("Bocetos") = CStr(nBocetos) & " (2D) / " & CStr(nBocetos3D) & " (3D)"
+
+    '=================== geometría de trabajo visible ===================
+    If revTrabajo Then
+        RevisarGeometriaTrabajo(oDef, h)
+    End If
+
+    '=================== operaciones ===================
+    Dim nOper As Integer = 0
+    If revOperaciones Then
+        Try
+            For Each oFeat As PartFeature In oDef.Features
+                nOper += 1
+
+                ' salud
+                ' Se compara por NOMBRE de la enumeración, no por su miembro: así la
+                ' regla sigue compilando aunque la versión de Inventor no tenga alguno.
+                Dim salud As String = ""
+                Try : salud = oFeat.HealthStatus.ToString() : Catch : End Try
+
+                If salud.Contains("Sick") OrElse salud.Contains("InError") Then
+                    Anadir(h, "ALTA", "Operaciones", _
+                           "<b>" & Esc2(oFeat.Name) & "</b> está enferma (error). El modelo no está resuelto.")
+                ElseIf salud.Contains("OutOfDate") Then
+                    Anadir(h, "ALTA", "Operaciones", _
+                           "<b>" & Esc2(oFeat.Name) & "</b> está desactualizada: falta actualizar el modelo.")
+                ElseIf salud.Contains("Warning") Then
+                    Anadir(h, "MEDIA", "Operaciones", _
+                           "<b>" & Esc2(oFeat.Name) & "</b> tiene una advertencia.")
+                ElseIf salud.Contains("Suppressed") Then
+                    Anadir(h, "MEDIA", "Operaciones", _
+                           "<b>" & Esc2(oFeat.Name) & "</b> está suprimida.")
+                End If
+
+                Try
+                    If oFeat.Suppressed AndAlso Not salud.Contains("Suppressed") Then
+                        Anadir(h, "MEDIA", "Operaciones", "<b>" & Esc2(oFeat.Name) & "</b> está suprimida.")
+                    End If
+                Catch
+                End Try
+
+                ' adaptativa
+                If revAdaptativo Then
+                    Try
+                        If oFeat.Adaptive Then
+                            Anadir(h, "INFO", "Adaptatividad", _
+                                   "La operación <b>" & Esc2(oFeat.Name) & "</b> es adaptativa.")
+                        End If
+                    Catch
+                    End Try
+                End If
+
+                ' nombre por defecto
+                If EsNombrePorDefecto(oFeat.Name, prefijosDefecto) Then
+                    Anadir(h, "INFO", "Nombres", _
+                           "<b>" & Esc2(oFeat.Name) & "</b> conserva el nombre por defecto.")
+                End If
+            Next
+        Catch
+        End Try
+    End If
+    d("Operaciones") = CStr(nOper)
+
+    '=================== parámetros ===================
+    Dim nParamUsuario As Integer = 0
+    If revParametros Then
+        Dim expresiones As New System.Collections.Generic.List(Of String)
+        Try
+            For Each oPar As Parameter In oDef.Parameters
+                Try : expresiones.Add(oPar.Expression) : Catch : End Try
+            Next
+        Catch
+        End Try
+
+        Try
+            For Each oUP As Parameter In oDef.Parameters.UserParameters
+                nParamUsuario += 1
+                Dim nombre As String = ""
+                Try : nombre = oUP.Name : Catch : End Try
+                If nombre = "" Then Continue For
+
+                Dim usado As Boolean = False
+                For Each ex As String In expresiones
+                    If ex Is Nothing Then Continue For
+                    If ContieneToken(ex, nombre) Then
+                        usado = True
+                        Exit For
+                    End If
+                Next
+
+                If Not usado Then
+                    Anadir(h, "INFO", "Parámetros", _
+                           "El parámetro de usuario <b>" & Esc2(nombre) & _
+                           "</b> no aparece en ninguna expresión: puede estar sin usar.")
+                End If
+            Next
+        Catch
+        End Try
+    End If
+    d("ParamUsuario") = CStr(nParamUsuario)
+
+End Sub
+
+
+'=====================================================================
+' Un boceto: vacío, restricciones, Fijar, cotas de referencia, consumo.
+'=====================================================================
+Sub RevisarBoceto(oDoc As Document, oSk As Object, oEnts As Object, tipo As String, _
+                  h As System.Collections.Generic.List(Of String), _
+                  revNoConsumidos As Boolean, prefijosDefecto As String)
+
+    Dim nombre As String = "(sin nombre)"
+    Try : nombre = oSk.Name : Catch : End Try
+
+    ' --- número de entidades
+    Dim nEnt As Integer = 0
+    Try
+        For Each oEnt As Object In oEnts
+            nEnt += 1
+        Next
+    Catch
+    End Try
+
+    If nEnt = 0 Then
+        Anadir(h, "MEDIA", "Bocetos", _
+               "<b>" & Esc2(nombre) & "</b> (" & tipo & ") está vacío: sobra en el árbol.")
+        Return
+    End If
+
+    ' --- estado de restricción
+    Dim st As Integer = -1
+    Try : st = CInt(oSk.ConstraintStatus) : Catch : End Try
+
+    If st = ConstraintStatusEnum.kOverConstrainedConstraintStatus Then
+        Anadir(h, "ALTA", "Bocetos", _
+               "<b>" & Esc2(nombre) & "</b> (" & tipo & ") está <b>restringido en exceso</b>.")
+    ElseIf st = ConstraintStatusEnum.kUnderConstrainedConstraintStatus Then
+        Dim libres As Integer = ContarLibres(oEnts)
+        Anadir(h, "ALTA", "Bocetos", _
+               "<b>" & Esc2(nombre) & "</b> (" & tipo & ") no está totalmente restringido" & _
+               IIf(libres > 0, " (" & libres & " de " & nEnt & " entidades libres)", "") & ".")
+    ElseIf st <> ConstraintStatusEnum.kFullyConstrainedConstraintStatus AndAlso st <> -1 Then
+        Anadir(h, "ALTA", "Bocetos", _
+               "<b>" & Esc2(nombre) & "</b> (" & tipo & ") no está totalmente restringido (código " & st & ").")
+    End If
+
+    ' --- restricciones Fijar (GroundConstraint)
+    Dim nFijar As Integer = 0
+    Dim entidadesFijadas As New System.Text.StringBuilder
+    Try
+        For Each oCon As Object In oSk.GeometricConstraints
+            Try
+                ' En la API la restricción Fijar es una GroundConstraint
+                If oCon.Type.ToString().Contains("Ground") Then
+                    nFijar += 1
+                    If nFijar <= 5 Then
+                        Try
+                            entidadesFijadas.Append(NombreTipoEntidad(oCon.Entity.Type.ToString()) & ", ")
+                        Catch
+                        End Try
+                    End If
+                End If
+            Catch
+            End Try
+        Next
+    Catch
+    End Try
+
+    If nFijar > 0 Then
+        Dim det As String = "<b>" & Esc2(nombre) & "</b> (" & tipo & ") usa " & nFijar & _
+                            " restricción(es) <b>Fijar</b>"
+        If entidadesFijadas.Length > 0 Then
+            det &= " sobre: " & Esc2(entidadesFijadas.ToString().TrimEnd(" "c, ","c))
+        End If
+        det &= ". Fijar no sustituye a restringir bien el boceto."
+        Anadir(h, "MEDIA", "Bocetos", det)
+    End If
+
+    ' --- cotas de referencia (driven)
+    Dim nRef As Integer = 0
+    Try
+        For Each oDim As Object In oSk.DimensionConstraints
+            Try
+                If oDim.Driven Then nRef += 1
+            Catch
+            End Try
+        Next
+    Catch
+    End Try
+    If nRef > 0 Then
+        Anadir(h, "INFO", "Bocetos", _
+               "<b>" & Esc2(nombre) & "</b> (" & tipo & ") tiene " & nRef & _
+               " cota(s) de referencia: no restringen nada.")
+    End If
+
+    ' --- nombre por defecto
+    If EsNombrePorDefecto(nombre, prefijosDefecto) Then
+        Anadir(h, "INFO", "Nombres", "El boceto <b>" & Esc2(nombre) & "</b> conserva el nombre por defecto.")
+    End If
+
+    ' --- boceto no consumido por ninguna operación
+    If revNoConsumidos Then
+        Dim estado As Integer = EstadoConsumo(oDoc, oSk)   ' 1 = consumido, 0 = suelto, -1 = desconocido
+        If estado = 0 Then
+            Anadir(h, "MEDIA", "Bocetos", _
+                   "<b>" & Esc2(nombre) & "</b> (" & tipo & ") no lo usa ninguna operación: es un boceto suelto.")
+        End If
+    End If
+
+End Sub
+
+
+Function ContarLibres(oEnts As Object) As Integer
+    Dim n As Integer = 0
+    Try
+        For Each oEnt As Object In oEnts
+            Try
+                If CInt(oEnt.ConstraintStatus) <> ConstraintStatusEnum.kFullyConstrainedConstraintStatus Then n += 1
+            Catch
+            End Try
+        Next
+    Catch
+    End Try
+    Return n
+End Function
+
+
+'=====================================================================
+' ¿La operación consume este boceto?
+' Se mira el nodo padre en el navegador del modelo: un boceto consumido
+' cuelga de la operación que lo usa.
+' Devuelve 1 consumido, 0 suelto, -1 no se pudo determinar.
+'=====================================================================
+Function EstadoConsumo(oDoc As Document, oSk As Object) As Integer
+    Try
+        Dim oPanel As BrowserPane = oDoc.BrowserPanes.Item("Model")
+        Dim oNodo As BrowserNode = oPanel.GetBrowserNodeFromObject(oSk)
+        If oNodo Is Nothing Then Return -1
+
+        Dim oPadre As BrowserNode = oNodo.Parent
+        If oPadre Is Nothing Then Return 0
+
+        Dim nativo As Object = Nothing
+        Try : nativo = oPadre.NativeObject : Catch : Return -1 : End Try
+
+        If nativo Is Nothing Then Return 0
+        If TypeOf nativo Is PartFeature Then Return 1
+        Return 0
+    Catch
+        Return -1
+    End Try
+End Function
+
+
+'=====================================================================
+' Planos, ejes y puntos de trabajo visibles.
+' Se separan los del origen de los creados por el alumno, porque el
+' descuido no es el mismo.
+'=====================================================================
+Sub RevisarGeometriaTrabajo(oDef As PartComponentDefinition, h As System.Collections.Generic.List(Of String))
+
+    Dim origenVisible As New System.Text.StringBuilder
+    Dim usuarioVisible As New System.Text.StringBuilder
+    Dim nOrigen As Integer = 0
+    Dim nUsuario As Integer = 0
+
+    RecorrerTrabajo(oDef.WorkPlanes, origenVisible, usuarioVisible, nOrigen, nUsuario)
+    RecorrerTrabajo(oDef.WorkAxes, origenVisible, usuarioVisible, nOrigen, nUsuario)
+    RecorrerTrabajo(oDef.WorkPoints, origenVisible, usuarioVisible, nOrigen, nUsuario)
+
+    If nUsuario > 0 Then
+        Anadir(h, "MEDIA", "Geometría de trabajo", _
+               nUsuario & " elemento(s) de trabajo creados por el alumno siguen visibles: " & _
+               Esc2(usuarioVisible.ToString().TrimEnd(" "c, ","c)) & ". Suelen ser restos de construcción.")
+    End If
+
+    If nOrigen > 0 Then
+        Anadir(h, "INFO", "Geometría de trabajo", _
+               nOrigen & " elemento(s) del origen visibles: " & _
+               Esc2(origenVisible.ToString().TrimEnd(" "c, ","c)) & ".")
+    End If
+
+End Sub
+
+
+Sub RecorrerTrabajo(coleccion As Object, origen As System.Text.StringBuilder, _
+                    usuario As System.Text.StringBuilder, _
+                    ByRef nOrigen As Integer, ByRef nUsuario As Integer)
+    Dim i As Integer = 0
+    Try
+        For Each oWG As Object In coleccion
+            i += 1
+            Try
+                If Not oWG.Visible Then Continue For
+            Catch
+                Continue For
+            End Try
+
+            ' ¿es del sistema de coordenadas de origen?
+            Dim esOrigen As Boolean = (i <= 3)
+            Try
+                esOrigen = oWG.IsCoordinateSystemElement
+            Catch
+            End Try
+
+            Dim nombre As String = ""
+            Try : nombre = oWG.Name : Catch : End Try
+
+            If esOrigen Then
+                nOrigen += 1
+                origen.Append(nombre & ", ")
+            Else
+                nUsuario += 1
+                usuario.Append(nombre & ", ")
+            End If
+        Next
+    Catch
+    End Try
+End Sub
+
+
+'=====================================================================
+' ¿El nombre es "prefijo + número", es decir, el que puso Inventor?
+'=====================================================================
+Function EsNombrePorDefecto(nombre As String, prefijos As String) As Boolean
+    If nombre Is Nothing OrElse nombre = "" Then Return False
+
+    For Each p As String In prefijos.Split(","c)
+        Dim pre As String = p.Trim()
+        If pre = "" Then Continue For
+        If nombre.Length <= pre.Length Then Continue For
+        If String.Compare(nombre.Substring(0, pre.Length), pre, True) <> 0 Then Continue For
+
+        Dim resto As String = nombre.Substring(pre.Length).Trim()
+        If resto = "" Then Continue For
+
+        Dim soloDigitos As Boolean = True
+        For Each c As Char In resto
+            If Not Char.IsDigit(c) Then
+                soloDigitos = False
+                Exit For
+            End If
+        Next
+        If soloDigitos Then Return True
+    Next
+
+    Return False
+End Function
+
+
+'=====================================================================
+' ¿La expresión usa este parámetro como palabra completa?
+'=====================================================================
+Function ContieneToken(expresion As String, nombre As String) As Boolean
+    If expresion Is Nothing OrElse nombre Is Nothing OrElse nombre = "" Then Return False
+
+    Dim pos As Integer = 0
+    Do
+        pos = expresion.IndexOf(nombre, pos, StringComparison.OrdinalIgnoreCase)
+        If pos < 0 Then Return False
+
+        Dim antesOK As Boolean = True
+        If pos > 0 Then
+            Dim c As Char = expresion(pos - 1)
+            If Char.IsLetterOrDigit(c) OrElse c = "_"c Then antesOK = False
+        End If
+
+        Dim finPos As Integer = pos + nombre.Length
+        Dim despuesOK As Boolean = True
+        If finPos < expresion.Length Then
+            Dim c2 As Char = expresion(finPos)
+            If Char.IsLetterOrDigit(c2) OrElse c2 = "_"c Then despuesOK = False
+        End If
+
+        If antesOK AndAlso despuesOK Then Return True
+        pos = finPos
+    Loop While pos < expresion.Length
+
+    Return False
+End Function
+
+
+'=====================================================================
+' Traducciones de enumeraciones.
+'=====================================================================
+' Recibe el nombre de la enumeración, p. ej. "kMillimeterLengthUnits".
+Function TextoUnidad(u As String) As String
+    If u Is Nothing Then Return ""
+    If u.Contains("Millimeter") Then Return "mm"
+    If u.Contains("Centimeter") Then Return "cm"
+    If u.Contains("Meter") Then Return "m"
+    If u.Contains("Inch") Then Return "in"
+    If u.Contains("Foot") Then Return "ft"
+    Return u
+End Function
+
+
+' Recibe el nombre de la enumeración, p. ej. "kSketchLineObject".
+Function NombreTipoEntidad(t As String) As String
+    If t Is Nothing Then Return "entidad"
+    If t.Contains("Line") Then Return "línea"
+    If t.Contains("Circle") Then Return "círculo"
+    If t.Contains("Arc") Then Return "arco"
+    If t.Contains("Point") Then Return "punto"
+    If t.Contains("Spline") Then Return "spline"
+    If t.Contains("Ellip") Then Return "elipse"
+    Return "entidad"
+End Function
+
+
+Function Esc2(s As String) As String
+    If s Is Nothing Then Return ""
+    s = s.Replace("&", "&amp;")
+    s = s.Replace("<", "&lt;")
+    s = s.Replace(">", "&gt;")
+    Return s
+End Function
+
+
+'=====================================================================
+' Informe HTML.
+'=====================================================================
+Sub EscribirInformePieza(ruta As String, _
+                         nombres As System.Collections.Generic.List(Of String), _
+                         datos As System.Collections.Generic.List(Of System.Collections.Generic.Dictionary(Of String, String)), _
+                         hallazgos As System.Collections.Generic.List(Of System.Collections.Generic.List(Of String)))
+
+    Dim h As New System.Text.StringBuilder
+
+    h.AppendLine("<html><head><meta charset='utf-8'><title>Higiene de pieza</title><style>")
+    h.AppendLine("body{font-family:Segoe UI,Arial,sans-serif;font-size:13px;margin:24px;color:#222}")
+    h.AppendLine("h1{font-size:20px} h2{font-size:16px;margin-top:28px;border-bottom:1px solid #ccc;padding-bottom:4px}")
+    h.AppendLine("table{border-collapse:collapse;width:100%;margin-top:8px}")
+    h.AppendLine("th,td{border:1px solid #ccc;padding:5px 7px;text-align:left;vertical-align:top}")
+    h.AppendLine("th{background:#eee}")
+    h.AppendLine("tr.alta td{background:#ffd6d6} tr.media td{background:#fff0cc} tr.info td{background:#f4f4f4}")
+    h.AppendLine("td.sev{font-weight:bold;white-space:nowrap;width:70px}")
+    h.AppendLine(".ok{color:#177245;font-weight:bold}")
+    h.AppendLine(".nota{background:#f0f4ff;border-left:4px solid #4a6fd0;padding:10px 14px;margin-top:18px}")
+    h.AppendLine("</style></head><body>")
+
+    h.AppendLine("<h1>Higiene de pieza</h1>")
+    h.AppendLine("<p>" & nombres.Count & " documento(s) &middot; generado el " & Esc2(CStr(DateTime.Now)) & "</p>")
+
+    '---------------- resumen ----------------
+    h.AppendLine("<h2>Resumen</h2>")
+    h.AppendLine("<table><tr><th>Archivo</th><th>Graves</th><th>Descuidos</th><th>Avisos</th>" & _
+                 "<th>Unidades</th><th>Material</th><th>Bocetos</th><th>Operaciones</th></tr>")
+    For i As Integer = 0 To nombres.Count - 1
+        Dim d As System.Collections.Generic.Dictionary(Of String, String) = datos(i)
+        Dim nA As Integer = ContarSeveridad(hallazgos(i), "ALTA")
+        Dim nM As Integer = ContarSeveridad(hallazgos(i), "MEDIA")
+        Dim nI As Integer = ContarSeveridad(hallazgos(i), "INFO")
+        Dim cls As String = "info"
+        If nA > 0 Then
+            cls = "alta"
+        ElseIf nM > 0 Then
+            cls = "media"
+        End If
+        h.AppendLine("<tr class='" & cls & "'><td>" & Esc2(nombres(i)) & "</td>" & _
+                     "<td>" & nA & "</td><td>" & nM & "</td><td>" & nI & "</td>" & _
+                     "<td>" & Esc2(Val3(d, "Unidades")) & "</td>" & _
+                     "<td>" & Esc2(Val3(d, "Material")) & "</td>" & _
+                     "<td>" & Esc2(Val3(d, "Bocetos")) & "</td>" & _
+                     "<td>" & Esc2(Val3(d, "Operaciones")) & "</td></tr>")
+    Next
+    h.AppendLine("</table>")
+
+    '---------------- detalle por documento ----------------
+    For i As Integer = 0 To nombres.Count - 1
+        Dim d As System.Collections.Generic.Dictionary(Of String, String) = datos(i)
+
+        h.AppendLine("<h2>" & Esc2(nombres(i)) & "</h2>")
+
+        h.AppendLine("<table><tr><th>Nº de pieza</th><th>Descripción</th><th>Diseñador</th>" & _
+                     "<th>Apariencia</th><th>Parámetros de usuario</th></tr>")
+        h.AppendLine("<tr><td>" & Esc2(Val3(d, "NumPieza")) & "</td>" & _
+                     "<td>" & Esc2(Val3(d, "Descripcion")) & "</td>" & _
+                     "<td>" & Esc2(Val3(d, "Disenador")) & "</td>" & _
+                     "<td>" & Esc2(Val3(d, "Apariencia")) & "</td>" & _
+                     "<td>" & Esc2(Val3(d, "ParamUsuario")) & "</td></tr></table>")
+
+        Dim lista As System.Collections.Generic.List(Of String) = hallazgos(i)
+        If lista.Count = 0 Then
+            h.AppendLine("<p class='ok'>Sin incidencias.</p>")
+            Continue For
+        End If
+
+        h.AppendLine("<table><tr><th>Severidad</th><th>Categoría</th><th>Detalle</th></tr>")
+        EscribirFilas(h, lista, "ALTA", "alta")
+        EscribirFilas(h, lista, "MEDIA", "media")
+        EscribirFilas(h, lista, "INFO", "info")
+        h.AppendLine("</table>")
+    Next
+
+    '---------------- cómo leer esto ----------------
+    h.AppendLine("<div class='nota'><b>Cómo leer esto</b><br><br>")
+    h.AppendLine("<b>Graves</b> son cosas que impiden dar el modelo por bueno: bocetos sin restringir o restringidos ")
+    h.AppendLine("en exceso, operaciones enfermas o desactualizadas, unidades que no son las de clase.<br><br>")
+    h.AppendLine("<b>Descuidos</b> son señales de trabajo poco cuidado que rara vez invalidan la pieza por sí solas: ")
+    h.AppendLine("bocetos vacíos o sueltos, restricciones <i>Fijar</i>, geometría de trabajo olvidada a la vista, ")
+    h.AppendLine("material sin asignar, iProperties en blanco.<br><br>")
+    h.AppendLine("<b>Avisos</b> son datos para mirar, no faltas: nombres por defecto, cotas de referencia, ")
+    h.AppendLine("parámetros que parecen no usarse.<br><br>")
+    h.AppendLine("Dos comprobaciones son heurísticas y conviene confirmarlas a mano antes de puntuar: los ")
+    h.AppendLine("<b>bocetos sueltos</b> se deducen del nodo padre en el navegador, y los <b>parámetros sin usar</b> ")
+    h.AppendLine("se buscan en las expresiones de los demás parámetros, así que un parámetro usado solo desde una ")
+    h.AppendLine("regla iLogic aparecerá como no usado.")
+    h.AppendLine("</div>")
+
+    h.AppendLine("</body></html>")
+
+    System.IO.File.WriteAllText(ruta, h.ToString(), System.Text.Encoding.UTF8)
+
+End Sub
+
+
+Sub EscribirFilas(h As System.Text.StringBuilder, _
+                  lista As System.Collections.Generic.List(Of String), _
+                  sev As String, cls As String)
+    For Each s As String In lista
+        If Not s.StartsWith(sev & "|") Then Continue For
+        Dim partes() As String = s.Split(New Char() {"|"c}, 3)
+        h.AppendLine("<tr class='" & cls & "'><td class='sev'>" & partes(0) & "</td><td>" & _
+                     partes(1) & "</td><td>" & partes(2) & "</td></tr>")
+    Next
+End Sub
+
+
+Function Val3(d As System.Collections.Generic.Dictionary(Of String, String), clave As String) As String
+    If d.ContainsKey(clave) Then Return d(clave)
+    Return ""
+End Function

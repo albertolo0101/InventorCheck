@@ -1,0 +1,237 @@
+﻿'=====================================================================
+' Regla:    Verificar_Restricciones_Completas
+' Objetivo: Revisar todos los bocetos del documento e informar de los
+'           que NO están totalmente restringidos.
+'
+' Aplica a:  .ipt  .iam
+' Autor:     Alberto López
+' Añadida:   2026-09
+'
+' Guardar como regla EXTERNA (ver README.md).
+'=====================================================================
+
+Sub Main()
+
+    '------------------------------ OPCIONES --------------------------
+    Dim REVISAR_BOCETOS_3D    As Boolean = True    ' evaluar también los bocetos 3D
+    Dim REVISAR_REFERENCIADOS As Boolean = False   ' ensamblaje: entrar además en cada pieza / subensamblaje
+    Dim OFRECER_SELECCION     As Boolean = True    ' ofrecer seleccionar los bocetos afectados en el navegador
+    Dim MAX_LINEAS            As Integer = 40      ' máximo de bocetos listados en el diálogo
+    '------------------------------------------------------------------
+
+    Dim oDoc As Document = ThisDoc.Document
+    ' Si guarda esto como regla externa y quiere que actúe siempre sobre
+    ' el documento que esté encima, use esta línea en su lugar:
+    ' Dim oDoc As Document = ThisApplication.ActiveDocument
+
+    If oDoc Is Nothing Then
+        MessageBox.Show("No hay ningún documento que revisar.", "Verificación de bocetos", _
+                        MessageBoxButtons.OK, MessageBoxIcon.Exclamation)
+        Return
+    End If
+
+    If oDoc.DocumentType <> DocumentTypeEnum.kPartDocumentObject AndAlso _
+       oDoc.DocumentType <> DocumentTypeEnum.kAssemblyDocumentObject Then
+        MessageBox.Show("Esta regla solo se ejecuta sobre piezas (.ipt) y ensamblajes (.iam).", _
+                        "Verificación de bocetos", MessageBoxButtons.OK, MessageBoxIcon.Exclamation)
+        Return
+    End If
+
+    Dim sb      As New System.Text.StringBuilder
+    Dim malos   As New System.Collections.ArrayList
+    Dim total   As Integer = 0
+    Dim nMalos  As Integer = 0
+    Dim nVacios As Integer = 0
+
+    RevisarDocumento(oDoc, "", sb, malos, total, nMalos, nVacios, REVISAR_BOCETOS_3D, True, MAX_LINEAS)
+
+    If REVISAR_REFERENCIADOS AndAlso oDoc.DocumentType = DocumentTypeEnum.kAssemblyDocumentObject Then
+        For Each oRef As Document In oDoc.AllReferencedDocuments
+            ' El Centro de contenido no es trabajo del alumno: se omite
+            If InStr(oRef.FullFileName, "Content Center Files") > 0 Then Continue For
+            RevisarDocumento(oRef, _
+                             System.IO.Path.GetFileNameWithoutExtension(oRef.FullFileName) & " > ", _
+                             sb, malos, total, nMalos, nVacios, REVISAR_BOCETOS_3D, False, MAX_LINEAS)
+        Next
+    End If
+
+    If nMalos > MAX_LINEAS Then sb.AppendLine("   ... y " & (nMalos - MAX_LINEAS) & " más")
+
+    Dim titulo As String = "Verificación de restricciones - " & oDoc.DisplayName
+
+    '--------------------------- todo correcto -------------------------
+    If nMalos = 0 Then
+        MessageBox.Show("Todos los bocetos están totalmente restringidos." & vbCrLf & vbCrLf & _
+                        "Bocetos evaluados : " & total & vbCrLf & _
+                        "Bocetos vacíos omitidos : " & nVacios, _
+                        titulo, MessageBoxButtons.OK, MessageBoxIcon.Information)
+        Return
+    End If
+
+    '--------------------------- informe -------------------------------
+    Dim msg As String = nMalos & " de " & total & " bocetos necesitan atención:" & vbCrLf & vbCrLf & sb.ToString()
+    If nVacios > 0 Then msg &= vbCrLf & "(" & nVacios & " boceto(s) vacío(s) omitido(s))"
+
+    If OFRECER_SELECCION AndAlso malos.Count > 0 Then
+        msg &= vbCrLf & vbCrLf & "¿Seleccionarlos en el navegador del modelo?"
+        If MessageBox.Show(msg, titulo, MessageBoxButtons.YesNo, MessageBoxIcon.Warning) = DialogResult.Yes Then
+            Try
+                oDoc.SelectSet.Clear()
+                For Each o As Object In malos
+                    Try
+                        oDoc.SelectSet.Select(o)
+                    Catch
+                    End Try
+                Next
+            Catch
+            End Try
+        End If
+    Else
+        MessageBox.Show(msg, titulo, MessageBoxButtons.OK, MessageBoxIcon.Warning)
+    End If
+
+End Sub
+
+
+'=====================================================================
+' Recorre un documento: primero los bocetos 2D, después los 3D.
+'=====================================================================
+Sub RevisarDocumento(oDoc As Document, prefijo As String, sb As System.Text.StringBuilder, _
+                     malos As System.Collections.ArrayList, ByRef total As Integer, _
+                     ByRef nMalos As Integer, ByRef nVacios As Integer, _
+                     revisar3D As Boolean, recopilar As Boolean, maxLineas As Integer)
+
+    Dim oDef As Object = Nothing
+
+    If oDoc.DocumentType = DocumentTypeEnum.kPartDocumentObject Then
+        oDef = CType(oDoc, PartDocument).ComponentDefinition
+    ElseIf oDoc.DocumentType = DocumentTypeEnum.kAssemblyDocumentObject Then
+        oDef = CType(oDoc, AssemblyDocument).ComponentDefinition
+    Else
+        Return
+    End If
+
+    ' ---------------- bocetos 2D ----------------
+    Try
+        For Each oSk As PlanarSketch In oDef.Sketches
+            EvaluarBoceto(oSk, oSk.SketchEntities, "2D", prefijo, sb, malos, _
+                          total, nMalos, nVacios, recopilar, maxLineas)
+        Next
+    Catch
+    End Try
+
+    ' ---------------- bocetos 3D ----------------
+    If revisar3D Then
+        Try
+            For Each oSk3 As Sketch3D In oDef.Sketches3D
+                EvaluarBoceto(oSk3, oSk3.SketchEntities3D, "3D", prefijo, sb, malos, _
+                              total, nMalos, nVacios, recopilar, maxLineas)
+            Next
+        Catch
+        End Try
+    End If
+
+End Sub
+
+
+'=====================================================================
+' Evalúa un boceto.
+' Se usan dos fuentes de información independientes:
+'   1) el ConstraintStatus del boceto
+'   2) el ConstraintStatus de las entidades (respaldo + detalle)
+'=====================================================================
+Sub EvaluarBoceto(oSk As Object, oEnts As Object, tipo As String, prefijo As String, _
+                  sb As System.Text.StringBuilder, malos As System.Collections.ArrayList, _
+                  ByRef total As Integer, ByRef nMalos As Integer, ByRef nVacios As Integer, _
+                  recopilar As Boolean, maxLineas As Integer)
+
+    total += 1
+
+    Dim nEnt     As Integer = 0
+    Dim nSueltas As Integer = 0
+    Dim nLeidas  As Integer = 0
+    ContarEntidades(oEnts, nEnt, nSueltas, nLeidas)
+
+    ' boceto vacío -> no hay nada que restringir
+    If nEnt = 0 Then
+        nVacios += 1
+        Return
+    End If
+
+    Dim st As Integer = -1          ' -1 = no se pudo leer el estado
+    Try
+        st = CInt(oSk.ConstraintStatus)
+    Catch
+    End Try
+
+    ' el propio boceto se declara totalmente restringido -> correcto
+    If st = ConstraintStatusEnum.kFullyConstrainedConstraintStatus Then Return
+
+    ' ya hemos salido en el caso "totalmente restringido", así que cualquier
+    ' estado que sí hayamos podido leer significa que el boceto necesita atención
+    Dim malSeguro As Boolean = (st <> -1)
+
+    ' estado ilegible / desconocido, pero todas las entidades se declaran fijas -> correcto
+    If Not malSeguro AndAlso nLeidas > 0 AndAlso nSueltas = 0 Then Return
+
+    nMalos += 1
+    If nMalos <= maxLineas Then
+        sb.AppendLine("   * " & prefijo & oSk.Name & "  (" & tipo & ")  -  " & _
+                      TextoEstado(st, nSueltas, nEnt, nLeidas))
+    End If
+    If recopilar Then malos.Add(oSk)
+
+End Sub
+
+
+'=====================================================================
+' Cuenta las entidades y cuántas de ellas siguen libres.
+'=====================================================================
+Sub ContarEntidades(oEnts As Object, ByRef nEnt As Integer, ByRef nSueltas As Integer, ByRef nLeidas As Integer)
+
+    nEnt = 0
+    nSueltas = 0
+    nLeidas = 0
+
+    Try
+        For Each oEnt As Object In oEnts
+            nEnt += 1
+            Try
+                Dim s As Integer = CInt(oEnt.ConstraintStatus)
+                nLeidas += 1
+                If s <> ConstraintStatusEnum.kFullyConstrainedConstraintStatus Then nSueltas += 1
+            Catch
+            End Try
+        Next
+    Catch
+    End Try
+
+End Sub
+
+
+'=====================================================================
+' Estado en lenguaje legible.
+'=====================================================================
+Function TextoEstado(st As Integer, nSueltas As Integer, nEnt As Integer, nLeidas As Integer) As String
+
+    Dim s As String
+
+    If st = ConstraintStatusEnum.kUnderConstrainedConstraintStatus Then
+        s = "insuficientemente restringido"
+    ElseIf st = ConstraintStatusEnum.kOverConstrainedConstraintStatus Then
+        s = "RESTRINGIDO EN EXCESO"
+    ElseIf st <> -1 Then
+        s = "no está totalmente restringido (código de estado " & st & ")"
+    ElseIf nLeidas > 0 AndAlso nSueltas > 0 Then
+        s = "insuficientemente restringido"
+    Else
+        s = "no se pudo evaluar el estado - abra el boceto y revíselo a mano"
+    End If
+
+    If nLeidas > 0 AndAlso nSueltas > 0 Then
+        s &= " (" & nSueltas & " de " & nEnt & " entidades siguen libres)"
+    End If
+
+    Return s
+
+End Function

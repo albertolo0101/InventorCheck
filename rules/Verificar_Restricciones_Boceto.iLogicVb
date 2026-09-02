@@ -1,0 +1,97 @@
+﻿'=====================================================================
+' Regla:    Verificar_Restricciones_Boceto
+' Objetivo: Revisar los bocetos 2D de una pieza y avisar de los que no
+'           están totalmente restringidos.
+'
+' Aplica a:  .ipt
+' Autor:     Alberto López
+' Añadida:   2026-09
+'
+' Versión mínima, pensada como ejemplo de lectura. Para corregir
+' trabajos use Verificar_Restricciones_Completas.
+'
+' Guardar como regla EXTERNA (ver README.md).
+'=====================================================================
+
+' Comprobar que hay algún documento abierto
+If ThisApplication.Documents.Count = 0 Then
+    MessageBox.Show("No hay ningún documento de Inventor abierto.",
+                    "Verificación de restricciones")
+    Return
+End If
+
+' Comprobar que el documento activo es una pieza
+If ThisApplication.ActiveDocument.DocumentType <> _
+    DocumentTypeEnum.kPartDocumentObject Then
+
+    MessageBox.Show(
+        "Esta regla solo funciona con piezas de Inventor (.ipt)." & vbCrLf &
+        vbCrLf &
+        "Abra un archivo de pieza y vuelva a ejecutar la regla.",
+        "Verificación de restricciones")
+
+    Return
+End If
+
+
+' Obtener la pieza activa
+Dim oDoc As PartDocument
+oDoc = ThisApplication.ActiveDocument
+
+Dim oDef As PartComponentDefinition
+oDef = oDoc.ComponentDefinition
+
+
+' Variables del informe
+Dim oSketch As PlanarSketch
+Dim Informe As String = ""
+Dim NumProblemas As Integer = 0
+Dim NumTotal As Integer = 0
+
+
+' Revisar todos los bocetos 2D
+For Each oSketch In oDef.Sketches
+
+    NumTotal = NumTotal + 1
+
+    If oSketch.ConstraintStatus <> _
+        ConstraintStatusEnum.kFullyConstrainedConstraintStatus Then
+
+        NumProblemas = NumProblemas + 1
+
+        Informe = Informe &
+                  NumProblemas.ToString & ". " &
+                  oSketch.Name & vbCrLf
+
+    End If
+
+Next
+
+
+' Mostrar resultados
+If NumTotal = 0 Then
+
+    MessageBox.Show(
+        "Esta pieza no contiene ningún boceto 2D.",
+        "Verificación de restricciones")
+
+ElseIf NumProblemas = 0 Then
+
+    MessageBox.Show(
+        "TODOS LOS BOCETOS ESTÁN TOTALMENTE RESTRINGIDOS" & vbCrLf &
+        vbCrLf &
+        "Bocetos revisados: " & NumTotal,
+        "Verificación de restricciones")
+
+Else
+
+    MessageBox.Show(
+        "HAY BOCETOS QUE NECESITAN ATENCIÓN" & vbCrLf &
+        "--------------------------------" & vbCrLf &
+        vbCrLf &
+        Informe & vbCrLf &
+        "Bocetos revisados: " & NumTotal & vbCrLf &
+        "Sin restringir por completo: " & NumProblemas,
+        "Verificación de restricciones")
+
+End If
