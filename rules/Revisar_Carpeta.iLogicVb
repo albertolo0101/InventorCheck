@@ -1,0 +1,537 @@
+﻿'=====================================================================
+' Regla:    Revisar_Carpeta
+' Objetivo: Pasar todas las herramientas de higiene sobre una carpeta de
+'           entregas y dejar UN informe HTML y UN CSV para la hoja de
+'           notas.
+'
+' Aplica a:  cualquier carpeta con .ipt / .iam / .idw / .dwg
+' Autor:     Alberto López
+' Añadida:   2026-09
+'
+' Recorre la carpeta (opcionalmente con subcarpetas), y por cada archivo
+' llama a la regla de higiene que corresponde a su tipo. Cada regla abre
+' el archivo de forma invisible, lo revisa y lo cierra SIN GUARDAR; aquí
+' solo se recogen los hallazgos y se juntan en un único informe.
+'
+' Necesita instaladas, en el mismo directorio de reglas externas:
+'   Higiene_Pieza · Higiene_Dibujo · Higiene_Ensamblaje
+'
+' Si Inventor no deja ejecutar la regla sin nada abierto, abra cualquier
+' documento (o una pieza en blanco) y vuelva a lanzarla: no se toca.
+'
+' Guardar como regla EXTERNA (ver README.md).
+'=====================================================================
+
+Sub Main()
+
+    '------------------------------ OPCIONES --------------------------
+    Dim INCLUIR_SUBCARPETAS As Boolean = True   ' una carpeta por alumno, típicamente
+    Dim ABRIR_INFORME       As Boolean = True
+    Dim ABRIR_CSV           As Boolean = False  ' True = abrirlo en Excel al terminar
+
+    ' Qué tipos revisar
+    Dim REV_PIEZAS      As Boolean = True    ' .ipt  -> Higiene_Pieza
+    Dim REV_ENSAMBLAJES As Boolean = True    ' .iam  -> Higiene_Ensamblaje
+    Dim REV_PLANOS      As Boolean = True    ' .idw .dwg -> Higiene_Dibujo
+
+    ' El CSV se abre en Excel: en configuración regional española el
+    ' separador de listas es el punto y coma.
+    Dim SEPARADOR_CSV As String = ";"
+
+    ' Salvaguardas
+    Dim MAX_ARCHIVOS As Integer = 400   ' corta antes de tragarse un disco entero
+    Dim CARPETA_SALIDA As String = ""   ' "" = junto a la carpeta revisada; si no, ruta fija
+
+    ' Nada que contenga estos textos se revisa (biblioteca, copias de Inventor)
+    Dim EXCLUIR As String = "Content Center Files,OldVersions,\_V,Biblioteca,Library"
+    '------------------------------------------------------------------
+
+    ' ---------- elegir carpeta ----------
+    Dim fbd As New System.Windows.Forms.FolderBrowserDialog
+    fbd.Description = "Seleccione la carpeta de entregas a revisar"
+    fbd.ShowNewFolderButton = False
+    If fbd.ShowDialog() <> System.Windows.Forms.DialogResult.OK Then Return
+
+    Dim carpeta As String = fbd.SelectedPath
+    If carpeta = "" OrElse Not System.IO.Directory.Exists(carpeta) Then Return
+
+    ' ---------- reunir los archivos ----------
+    Dim rutas As New System.Collections.Generic.List(Of String)
+    Dim opcion As System.IO.SearchOption = System.IO.SearchOption.TopDirectoryOnly
+    If INCLUIR_SUBCARPETAS Then opcion = System.IO.SearchOption.AllDirectories
+
+    Try
+        For Each f As String In System.IO.Directory.GetFiles(carpeta, "*.*", opcion)
+
+            Dim ext As String = System.IO.Path.GetExtension(f).ToLower()
+
+            If ext = ".ipt" AndAlso Not REV_PIEZAS Then Continue For
+            If ext = ".iam" AndAlso Not REV_ENSAMBLAJES Then Continue For
+            If (ext = ".idw" OrElse ext = ".dwg") AndAlso Not REV_PLANOS Then Continue For
+            If ext <> ".ipt" AndAlso ext <> ".iam" AndAlso ext <> ".idw" AndAlso ext <> ".dwg" Then Continue For
+
+            If Excluido(f, EXCLUIR) Then Continue For
+
+            rutas.Add(f)
+            If rutas.Count >= MAX_ARCHIVOS Then Exit For
+        Next
+    Catch ex As Exception
+        MessageBox.Show("No se pudo leer la carpeta:" & vbCrLf & ex.Message, _
+                        "Revisar carpeta", MessageBoxButtons.OK, MessageBoxIcon.Exclamation)
+        Return
+    End Try
+
+    If rutas.Count = 0 Then
+        MessageBox.Show("No se ha encontrado ningún archivo de Inventor en esa carpeta.", _
+                        "Revisar carpeta", MessageBoxButtons.OK, MessageBoxIcon.Information)
+        Return
+    End If
+
+    rutas.Sort()
+
+    If MessageBox.Show(rutas.Count & " archivo(s) encontrados en:" & vbCrLf & carpeta & vbCrLf & vbCrLf & _
+                       "Se abrirán uno a uno de forma invisible y se cerrarán sin guardar." & vbCrLf & _
+                       "En una clase entera esto puede tardar varios minutos." & vbCrLf & vbCrLf & _
+                       "¿Continuar?", _
+                       "Revisar carpeta", MessageBoxButtons.YesNo, MessageBoxIcon.Question) <> DialogResult.Yes Then
+        Return
+    End If
+
+    ' ---------- recorrer ----------
+    Dim nombres    As New System.Collections.Generic.List(Of String)
+    Dim relativas  As New System.Collections.Generic.List(Of String)
+    Dim tipos      As New System.Collections.Generic.List(Of String)
+    Dim datos      As New System.Collections.Generic.List(Of System.Collections.Generic.Dictionary(Of String, String))
+    Dim hallazgos  As New System.Collections.Generic.List(Of System.Collections.Generic.List(Of String))
+
+    Dim silencioPrevio As Boolean = ThisApplication.SilentOperation
+    ThisApplication.SilentOperation = True
+
+    Try
+        For Each ruta As String In rutas
+
+            Dim ext As String = System.IO.Path.GetExtension(ruta).ToLower()
+            Dim regla As String = ""
+            Dim tipo  As String = ""
+
+            If ext = ".ipt" Then
+                regla = "Higiene_Pieza"
+                tipo = "Pieza"
+            ElseIf ext = ".iam" Then
+                regla = "Higiene_Ensamblaje"
+                tipo = "Ensamblaje"
+            Else
+                regla = "Higiene_Dibujo"
+                tipo = "Plano"
+            End If
+
+            nombres.Add(System.IO.Path.GetFileName(ruta))
+            relativas.Add(RutaRelativa(carpeta, ruta))
+            tipos.Add(tipo)
+
+            Dim h As System.Collections.Generic.List(Of String) = Nothing
+            Dim d As System.Collections.Generic.Dictionary(Of String, String) = Nothing
+
+            ' --- protocolo con las reglas de higiene ---
+            ' entrada : IC_Lote_Ruta       (ruta del archivo a revisar)
+            ' salida  : IC_Lote_Hallazgos  (List(Of String) "SEV|CATEGORÍA|DETALLE")
+            '           IC_Lote_Datos      (Dictionary(Of String,String) con el resumen)
+            LimpiarVariables()
+
+            Try
+                SharedVariable("IC_Lote_Ruta") = ruta
+                iLogicVb.RunExternalRule(regla)
+
+                Try
+                    If SharedVariable.Exists("IC_Lote_Hallazgos") Then
+                        h = CType(SharedVariable("IC_Lote_Hallazgos"), System.Collections.Generic.List(Of String))
+                    End If
+                Catch
+                End Try
+                Try
+                    If SharedVariable.Exists("IC_Lote_Datos") Then
+                        d = CType(SharedVariable("IC_Lote_Datos"), System.Collections.Generic.Dictionary(Of String, String))
+                    End If
+                Catch
+                End Try
+            Catch ex As Exception
+                h = New System.Collections.Generic.List(Of String)
+                h.Add("ALTA|Arnés|No se pudo ejecutar la regla <b>" & regla & "</b>: " & Esc2(ex.Message) & _
+                      ". Compruebe que está instalada en el mismo directorio de reglas externas.")
+            End Try
+
+            LimpiarVariables()
+
+            If h Is Nothing Then
+                h = New System.Collections.Generic.List(Of String)
+                h.Add("ALTA|Arnés|La regla <b>" & regla & "</b> no devolvió ningún resultado.")
+            End If
+            If d Is Nothing Then d = New System.Collections.Generic.Dictionary(Of String, String)
+
+            datos.Add(d)
+            hallazgos.Add(h)
+        Next
+    Finally
+        ThisApplication.SilentOperation = silencioPrevio
+        LimpiarVariables()
+    End Try
+
+    ' ---------- salida ----------
+    Dim destino As String = CARPETA_SALIDA
+    If destino = "" OrElse Not System.IO.Directory.Exists(destino) Then destino = System.IO.Path.GetTempPath()
+
+    Dim sello As String = DateTime.Now.ToString("yyyyMMdd_HHmmss")
+    Dim rutaInforme As String = System.IO.Path.Combine(destino, "RevisionCarpeta_" & sello & ".html")
+    Dim rutaCsv     As String = System.IO.Path.Combine(destino, "RevisionCarpeta_" & sello & ".csv")
+
+    EscribirInformeCarpeta(rutaInforme, carpeta, nombres, relativas, tipos, datos, hallazgos)
+    EscribirCsv(rutaCsv, nombres, relativas, tipos, datos, hallazgos, SEPARADOR_CSV)
+
+    If ABRIR_INFORME Then
+        Try
+            System.Diagnostics.Process.Start(rutaInforme)
+        Catch
+        End Try
+    End If
+    If ABRIR_CSV Then
+        Try
+            System.Diagnostics.Process.Start(rutaCsv)
+        Catch
+        End Try
+    End If
+
+    Dim conGraves As Integer = 0
+    Dim totalAlta As Integer = 0
+    For Each h As System.Collections.Generic.List(Of String) In hallazgos
+        Dim n As Integer = ContarSeveridad(h, "ALTA")
+        totalAlta += n
+        If n > 0 Then conGraves += 1
+    Next
+
+    MessageBox.Show(nombres.Count & " archivo(s) revisados." & vbCrLf & _
+                    conGraves & " con incidencias graves (" & totalAlta & " en total)." & vbCrLf & vbCrLf & _
+                    "Informe:" & vbCrLf & rutaInforme & vbCrLf & vbCrLf & _
+                    "CSV:" & vbCrLf & rutaCsv, _
+                    "Revisar carpeta", MessageBoxButtons.OK, MessageBoxIcon.Information)
+
+End Sub
+
+
+'=====================================================================
+' Utilidades.
+'=====================================================================
+Sub LimpiarVariables()
+    Try : SharedVariable.Remove("IC_Lote_Ruta") : Catch : End Try
+    Try : SharedVariable.Remove("IC_Lote_Hallazgos") : Catch : End Try
+    Try : SharedVariable.Remove("IC_Lote_Datos") : Catch : End Try
+End Sub
+
+
+Function Excluido(ruta As String, excluir As String) As Boolean
+    For Each p As String In excluir.Split(","c)
+        Dim t As String = p.Trim()
+        If t = "" Then Continue For
+        If InStr(1, ruta, t, vbTextCompare) > 0 Then Return True
+    Next
+    Return False
+End Function
+
+
+Function RutaRelativa(baseDir As String, ruta As String) As String
+    Try
+        Dim b As String = baseDir
+        If Not b.EndsWith("\") Then b &= "\"
+        If ruta.StartsWith(b, StringComparison.OrdinalIgnoreCase) Then
+            Return ruta.Substring(b.Length)
+        End If
+    Catch
+    End Try
+    Return System.IO.Path.GetFileName(ruta)
+End Function
+
+
+Function ContarSeveridad(h As System.Collections.Generic.List(Of String), sev As String) As Integer
+    Dim n As Integer = 0
+    For Each s As String In h
+        If s.StartsWith(sev & "|") Then n += 1
+    Next
+    Return n
+End Function
+
+
+Function Esc2(s As String) As String
+    If s Is Nothing Then Return ""
+    s = s.Replace("&", "&amp;")
+    s = s.Replace("<", "&lt;")
+    s = s.Replace(">", "&gt;")
+    Return s
+End Function
+
+
+' Quita las etiquetas HTML que los hallazgos llevan para el informe.
+Function SinHtml(s As String) As String
+    If s Is Nothing Then Return ""
+    Dim sb As New System.Text.StringBuilder
+    Dim dentro As Boolean = False
+    For Each c As Char In s
+        If c = "<"c Then
+            dentro = True
+        ElseIf c = ">"c Then
+            dentro = False
+        ElseIf Not dentro Then
+            sb.Append(c)
+        End If
+    Next
+    Return sb.ToString().Replace("&amp;", "&").Replace("&lt;", "<").Replace("&gt;", ">")
+End Function
+
+
+Function Val3(d As System.Collections.Generic.Dictionary(Of String, String), clave As String) As String
+    If d Is Nothing Then Return ""
+    If d.ContainsKey(clave) Then Return d(clave)
+    Return ""
+End Function
+
+
+' Orden de peor a mejor: primero los que más incidencias graves acumulan.
+Function ClaveOrden(h As System.Collections.Generic.List(Of String), i As Integer) As String
+    Dim nA As Integer = 999 - Math.Min(999, ContarSeveridad(h, "ALTA"))
+    Dim nM As Integer = 999 - Math.Min(999, ContarSeveridad(h, "MEDIA"))
+    Return nA.ToString("000") & "|" & nM.ToString("000") & "|" & i.ToString("0000")
+End Function
+
+
+'=====================================================================
+' CSV, una fila por archivo: lo que se pega en la hoja de notas.
+'=====================================================================
+Sub EscribirCsv(ruta As String, _
+                nombres As System.Collections.Generic.List(Of String), _
+                relativas As System.Collections.Generic.List(Of String), _
+                tipos As System.Collections.Generic.List(Of String), _
+                datos As System.Collections.Generic.List(Of System.Collections.Generic.Dictionary(Of String, String)), _
+                hallazgos As System.Collections.Generic.List(Of System.Collections.Generic.List(Of String)), _
+                sep As String)
+
+    Dim sb As New System.Text.StringBuilder
+
+    Dim cab() As String = {"Archivo", "Ruta relativa", "Tipo", "Graves", "Descuidos", "Avisos", _
+                           "Unidades", "Material", "Bocetos", "Operaciones", _
+                           "Componentes", "Fijados", "Con GDL", "Restricciones", _
+                           "Norma", "Proyeccion", "Formato", "Hojas", "Vistas", "Cotas", "Sobrescritas", _
+                           "Detalle de las graves"}
+    sb.AppendLine(String.Join(sep, cab))
+
+    For i As Integer = 0 To nombres.Count - 1
+
+        Dim d As System.Collections.Generic.Dictionary(Of String, String) = datos(i)
+        Dim h As System.Collections.Generic.List(Of String) = hallazgos(i)
+
+        Dim graves As New System.Collections.Generic.List(Of String)
+        For Each s As String In h
+            If s.StartsWith("ALTA|") Then
+                Dim partes() As String = s.Split(New Char() {"|"c}, 3)
+                graves.Add(SinHtml(partes(2)))
+            End If
+        Next
+
+        Dim fila() As String = { _
+            CampoCsv(nombres(i), sep), _
+            CampoCsv(relativas(i), sep), _
+            CampoCsv(tipos(i), sep), _
+            CStr(ContarSeveridad(h, "ALTA")), _
+            CStr(ContarSeveridad(h, "MEDIA")), _
+            CStr(ContarSeveridad(h, "INFO")), _
+            CampoCsv(Val3(d, "Unidades"), sep), _
+            CampoCsv(Val3(d, "Material"), sep), _
+            CampoCsv(Val3(d, "Bocetos"), sep), _
+            CampoCsv(Val3(d, "Operaciones"), sep), _
+            CampoCsv(Val3(d, "Componentes"), sep), _
+            CampoCsv(Val3(d, "Fijados"), sep), _
+            CampoCsv(Val3(d, "Sueltos"), sep), _
+            CampoCsv(Val3(d, "Restricciones"), sep), _
+            CampoCsv(Val3(d, "Norma"), sep), _
+            CampoCsv(Val3(d, "Proyeccion"), sep), _
+            CampoCsv(Val3(d, "Tamano"), sep), _
+            CampoCsv(Val3(d, "Hojas"), sep), _
+            CampoCsv(Val3(d, "Vistas"), sep), _
+            CampoCsv(Val3(d, "Cotas"), sep), _
+            CampoCsv(Val3(d, "Sobrescritas"), sep), _
+            CampoCsv(String.Join(" / ", graves.ToArray()), sep)}
+
+        sb.AppendLine(String.Join(sep, fila))
+    Next
+
+    ' UTF-8 con BOM: así Excel respeta los acentos al abrirlo con doble clic
+    System.IO.File.WriteAllText(ruta, sb.ToString(), System.Text.Encoding.UTF8)
+
+End Sub
+
+
+Function CampoCsv(s As String, sep As String) As String
+    If s Is Nothing Then Return ""
+    s = s.Replace(vbCrLf, " ").Replace(vbCr, " ").Replace(vbLf, " ")
+    If s.Contains(sep) OrElse s.Contains("""") Then
+        s = """" & s.Replace("""", """""") & """"
+    End If
+    Return s
+End Function
+
+
+'=====================================================================
+' Informe HTML: resumen de la clase arriba, detalle por archivo debajo.
+'=====================================================================
+Sub EscribirInformeCarpeta(ruta As String, carpeta As String, _
+                           nombres As System.Collections.Generic.List(Of String), _
+                           relativas As System.Collections.Generic.List(Of String), _
+                           tipos As System.Collections.Generic.List(Of String), _
+                           datos As System.Collections.Generic.List(Of System.Collections.Generic.Dictionary(Of String, String)), _
+                           hallazgos As System.Collections.Generic.List(Of System.Collections.Generic.List(Of String)))
+
+    Dim h As New System.Text.StringBuilder
+
+    h.AppendLine("<html><head><meta charset='utf-8'><title>Revisión de carpeta</title><style>")
+    h.AppendLine("body{font-family:Segoe UI,Arial,sans-serif;font-size:13px;margin:24px;color:#222}")
+    h.AppendLine("h1{font-size:20px} h2{font-size:16px;margin-top:28px;border-bottom:1px solid #ccc;padding-bottom:4px}")
+    h.AppendLine("h3{font-size:14px;margin-top:24px}")
+    h.AppendLine("table{border-collapse:collapse;width:100%;margin-top:8px}")
+    h.AppendLine("th,td{border:1px solid #ccc;padding:5px 7px;text-align:left;vertical-align:top}")
+    h.AppendLine("th{background:#eee}")
+    h.AppendLine("tr.alta td{background:#ffd6d6} tr.media td{background:#fff0cc} tr.info td{background:#f4f4f4}")
+    h.AppendLine("tr.limpio td{background:#e4f5e4}")
+    h.AppendLine("td.sev{font-weight:bold;white-space:nowrap;width:70px}")
+    h.AppendLine(".ok{color:#177245;font-weight:bold}")
+    h.AppendLine(".ruta{color:#666;font-size:11px}")
+    h.AppendLine(".nota{background:#f0f4ff;border-left:4px solid #4a6fd0;padding:10px 14px;margin-top:18px}")
+    h.AppendLine("</style></head><body>")
+
+    h.AppendLine("<h1>Revisión de carpeta</h1>")
+    h.AppendLine("<p><b>" & Esc2(carpeta) & "</b><br>" & nombres.Count & _
+                 " archivo(s) &middot; generado el " & Esc2(CStr(DateTime.Now)) & "</p>")
+
+    ' ---------- totales ----------
+    Dim nLimpios As Integer = 0, nConGraves As Integer = 0
+    Dim tA As Integer = 0, tM As Integer = 0, tI As Integer = 0
+    For i As Integer = 0 To nombres.Count - 1
+        Dim a As Integer = ContarSeveridad(hallazgos(i), "ALTA")
+        Dim m As Integer = ContarSeveridad(hallazgos(i), "MEDIA")
+        tA += a
+        tM += m
+        tI += ContarSeveridad(hallazgos(i), "INFO")
+        If a > 0 Then nConGraves += 1
+        If a = 0 AndAlso m = 0 Then nLimpios += 1
+    Next
+
+    h.AppendLine("<table><tr><th>Archivos</th><th>Sin nada que objetar</th><th>Con incidencias graves</th>" & _
+                 "<th>Graves (total)</th><th>Descuidos (total)</th><th>Avisos (total)</th></tr>")
+    h.AppendLine("<tr><td>" & nombres.Count & "</td><td>" & nLimpios & "</td><td>" & nConGraves & _
+                 "</td><td>" & tA & "</td><td>" & tM & "</td><td>" & tI & "</td></tr></table>")
+
+    ' ---------- resumen, peores primero ----------
+    Dim claves As New System.Collections.Generic.List(Of String)
+    For i As Integer = 0 To nombres.Count - 1
+        claves.Add(ClaveOrden(hallazgos(i), i))
+    Next
+    claves.Sort()
+
+    h.AppendLine("<h2>Resumen, peores primero</h2>")
+    h.AppendLine("<table><tr><th>Archivo</th><th>Tipo</th><th>Graves</th><th>Descuidos</th><th>Avisos</th>" & _
+                 "<th>Datos</th></tr>")
+
+    For Each k As String In claves
+        Dim partes() As String = k.Split("|"c)
+        Dim i As Integer = CInt(partes(2))
+        Dim d As System.Collections.Generic.Dictionary(Of String, String) = datos(i)
+
+        Dim nA As Integer = ContarSeveridad(hallazgos(i), "ALTA")
+        Dim nM As Integer = ContarSeveridad(hallazgos(i), "MEDIA")
+        Dim nI As Integer = ContarSeveridad(hallazgos(i), "INFO")
+
+        Dim cls As String = "info"
+        If nA > 0 Then
+            cls = "alta"
+        ElseIf nM > 0 Then
+            cls = "media"
+        Else
+            cls = "limpio"
+        End If
+
+        h.AppendLine("<tr class='" & cls & "'>" & _
+                     "<td><a href='#f" & i & "'>" & Esc2(nombres(i)) & "</a>" & _
+                     "<div class='ruta'>" & Esc2(relativas(i)) & "</div></td>" & _
+                     "<td>" & Esc2(tipos(i)) & "</td>" & _
+                     "<td>" & nA & "</td><td>" & nM & "</td><td>" & nI & "</td>" & _
+                     "<td>" & Esc2(Resumen(d, tipos(i))) & "</td></tr>")
+    Next
+    h.AppendLine("</table>")
+
+    ' ---------- detalle ----------
+    h.AppendLine("<h2>Detalle</h2>")
+
+    For Each k As String In claves
+        Dim partes() As String = k.Split("|"c)
+        Dim i As Integer = CInt(partes(2))
+
+        h.AppendLine("<h3 id='f" & i & "'>" & Esc2(relativas(i)) & _
+                     " <span class='ruta'>(" & Esc2(tipos(i)) & ")</span></h3>")
+
+        Dim lista As System.Collections.Generic.List(Of String) = hallazgos(i)
+        If lista.Count = 0 Then
+            h.AppendLine("<p class='ok'>Sin incidencias.</p>")
+            Continue For
+        End If
+
+        h.AppendLine("<table><tr><th>Severidad</th><th>Categoría</th><th>Detalle</th></tr>")
+        EscribirFilas(h, lista, "ALTA", "alta")
+        EscribirFilas(h, lista, "MEDIA", "media")
+        EscribirFilas(h, lista, "INFO", "info")
+        h.AppendLine("</table>")
+    Next
+
+    ' ---------- cómo leer esto ----------
+    h.AppendLine("<div class='nota'><b>Cómo leer esto</b><br><br>")
+    h.AppendLine("Cada archivo lo ha revisado la herramienta que le corresponde por tipo: ")
+    h.AppendLine("<b>Higiene_Pieza</b>, <b>Higiene_Ensamblaje</b> o <b>Higiene_Dibujo</b>. Los criterios ")
+    h.AppendLine("(unidades, norma, diedro, formatos admitidos, iProperties obligatorias) se ajustan en el bloque ")
+    h.AppendLine("OPCIONES <i>de cada una de esas reglas</i>, no aquí: este arnés solo las orquesta y junta los ")
+    h.AppendLine("resultados.<br><br>")
+    h.AppendLine("<b>Graves</b> impide dar el trabajo por bueno; <b>descuidos</b> es trabajo poco cuidado que rara ")
+    h.AppendLine("vez invalida la entrega; <b>avisos</b> son datos para mirar, no faltas. La tabla va ordenada de ")
+    h.AppendLine("peor a mejor, así que lo que hay que mirar está arriba.<br><br>")
+    h.AppendLine("El <b>CSV</b> que se ha generado junto a este informe lleva una fila por archivo con estas mismas ")
+    h.AppendLine("cuentas y una columna con el detalle de las graves: está pensado para pegarlo en la hoja de notas.<br><br>")
+    h.AppendLine("Ningún archivo se ha modificado: todos se abren de forma invisible y se cierran sin guardar.")
+    h.AppendLine("</div>")
+
+    h.AppendLine("</body></html>")
+
+    System.IO.File.WriteAllText(ruta, h.ToString(), System.Text.Encoding.UTF8)
+
+End Sub
+
+
+' Una línea de datos característicos según el tipo de documento.
+Function Resumen(d As System.Collections.Generic.Dictionary(Of String, String), tipo As String) As String
+    If tipo = "Pieza" Then
+        Return "unidades " & Val3(d, "Unidades") & " · material " & Val3(d, "Material") & _
+               " · " & Val3(d, "Bocetos") & " bocetos · " & Val3(d, "Operaciones") & " operaciones"
+    ElseIf tipo = "Ensamblaje" Then
+        Return Val3(d, "Componentes") & " componentes · " & Val3(d, "Fijados") & " fijados · " & _
+               Val3(d, "Sueltos") & " con GDL · " & Val3(d, "Restricciones") & " restricciones"
+    Else
+        Return Val3(d, "Norma") & " · " & Val3(d, "Proyeccion") & " · " & Val3(d, "Tamano") & _
+               " · " & Val3(d, "Hojas") & " hoja(s) · " & Val3(d, "Vistas") & " vistas · " & _
+               Val3(d, "Sobrescritas") & " cota(s) sobrescrita(s)"
+    End If
+End Function
+
+
+Sub EscribirFilas(h As System.Text.StringBuilder, _
+                  lista As System.Collections.Generic.List(Of String), _
+                  sev As String, cls As String)
+    For Each s As String In lista
+        If Not s.StartsWith(sev & "|") Then Continue For
+        Dim partes() As String = s.Split(New Char() {"|"c}, 3)
+        h.AppendLine("<tr class='" & cls & "'><td class='sev'>" & partes(0) & "</td><td>" & _
+                     partes(1) & "</td><td>" & partes(2) & "</td></tr>")
+    Next
+End Sub

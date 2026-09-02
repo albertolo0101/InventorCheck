@@ -47,10 +47,23 @@ Sub Main()
         "Sketch,Work Plane,Work Axis,Work Point"
     '------------------------------------------------------------------
 
+    ' ---------- modo lote: llamada desde Revisar_Carpeta ----------
+    ' Si el arnés ha dejado una ruta en una variable compartida, se revisa
+    ' ESE archivo, sin diálogos ni informe, y se devuelven los hallazgos por
+    ' la misma vía. Ver README, "Revisar una carpeta entera".
+    Dim rutaLote As String = ""
+    Try
+        If SharedVariable.Exists("IC_Lote_Ruta") Then rutaLote = CStr(SharedVariable("IC_Lote_Ruta"))
+    Catch
+    End Try
+    Dim modoLote As Boolean = (rutaLote <> "")
+
     ' ---------- construir la lista de archivos a revisar ----------
     Dim rutas As New System.Collections.Generic.List(Of String)
 
-    If USAR_DOCUMENTO_ACTIVO Then
+    If modoLote Then
+        rutas.Add(rutaLote)
+    ElseIf USAR_DOCUMENTO_ACTIVO Then
         Dim oAct As Document = ThisApplication.ActiveDocument
         If oAct Is Nothing Then
             MessageBox.Show("No hay ningún documento abierto.", "Higiene de pieza", _
@@ -130,6 +143,16 @@ Sub Main()
     Finally
         ThisApplication.SilentOperation = silencioPrevio
     End Try
+
+    ' ---------- modo lote: devolver los hallazgos y salir ----------
+    If modoLote Then
+        Try
+            SharedVariable("IC_Lote_Hallazgos") = hallazgos(0)
+            SharedVariable("IC_Lote_Datos") = datos(0)
+        Catch
+        End Try
+        Return
+    End If
 
     ' ---------- informe ----------
     Dim rutaInforme As String = System.IO.Path.Combine(System.IO.Path.GetTempPath(), _

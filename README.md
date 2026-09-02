@@ -17,6 +17,7 @@ comprobaciones que acaban haciendo a mano. Vea [Añadir una herramienta](#añadi
 
 | Regla | Se ejecuta sobre | Qué responde |
 |---|---|---|
+| [`Revisar_Carpeta`](rules/Revisar_Carpeta.iLogicVb) | una **carpeta** | Pasa las tres higienes sobre toda la clase y deja un informe y un CSV |
 | [`Higiene_Pieza`](rules/Higiene_Pieza.iLogicVb) | `.ipt` | ¿Está la pieza bien hecha? Bocetos, operaciones, material, unidades, parámetros |
 | [`Higiene_Dibujo`](rules/Higiene_Dibujo.iLogicVb) | `.idw` `.dwg` | ¿Cumple el plano la norma de clase? Diedro, formato, vistas, cotas sobrescritas |
 | [`Higiene_Ensamblaje`](rules/Higiene_Ensamblaje.iLogicVb) | `.iam` | ¿Está el conjunto realmente montado? Fijaciones, grados de libertad, restricciones |
@@ -41,6 +42,53 @@ lotes.
 > abiertos se leen tal cual sin tocarlos.
 
 ---
+
+### Revisar una carpeta entera
+
+`Revisar_Carpeta` es el multiplicador: convierte cualquier herramienta de
+higiene en una corrección de clase entera. Pide una carpeta, la recorre (con
+subcarpetas, que suele ser una por alumno), y por cada archivo llama a la regla
+que le toca por tipo — `.ipt` a `Higiene_Pieza`, `.iam` a `Higiene_Ensamblaje`,
+`.idw` y `.dwg` a `Higiene_Dibujo`. Al terminar deja dos archivos:
+
+- **un informe HTML** con los totales de la clase, una tabla resumen **ordenada
+  de peor a mejor** (con enlace al detalle de cada archivo) y el detalle
+  completo de cada entrega;
+- **un CSV**, una fila por archivo, con las cuentas de graves / descuidos /
+  avisos, los datos característicos de cada tipo y una columna con el detalle de
+  las incidencias graves. Va en UTF-8 con BOM y separado por `;`, así que se
+  abre en Excel con doble clic y con los acentos correctos.
+
+Los criterios (unidades, norma, diedro, formatos, iProperties obligatorias) se
+ajustan en el bloque `OPCIONES` **de cada regla de higiene**, no en el arnés: él
+solo las orquesta. Sus propias opciones son las del recorrido —
+`INCLUIR_SUBCARPETAS`, qué tipos revisar, `MAX_ARCHIVOS` (400 por defecto, para
+no tragarse un disco entero por error), `CARPETA_SALIDA`, `SEPARADOR_CSV` y
+`EXCLUIR`, que deja fuera el Centro de contenido, `OldVersions` y las carpetas
+de biblioteca.
+
+Antes de empezar dice cuántos archivos ha encontrado y pide confirmación: una
+clase entera tarda varios minutos. Como siempre, cada archivo se abre invisible
+y se cierra **sin guardar**.
+
+> **Es la única regla del repositorio con dependencias.** Necesita
+> `Higiene_Pieza`, `Higiene_Dibujo` y `Higiene_Ensamblaje` instaladas en el
+> mismo directorio de reglas externas. Si falta alguna, los archivos de ese tipo
+> salen en el informe con una incidencia grave que lo dice, y el resto se revisa
+> igual.
+
+**Cómo hablan entre ellas.** El arnés usa las variables compartidas de iLogic.
+Si añade una herramienta de higiene nueva y quiere que entre en el recorrido,
+respete este contrato y añada su extensión al `If` que reparte por tipo:
+
+| Variable | Sentido | Contenido |
+|---|---|---|
+| `IC_Lote_Ruta` | arnés → regla | Ruta del archivo a revisar. Si existe, la regla revisa **ese** archivo, sin diálogos ni informe propio |
+| `IC_Lote_Hallazgos` | regla → arnés | `List(Of String)` de `"SEVERIDAD` \| `CATEGORÍA` \| `DETALLE"` |
+| `IC_Lote_Datos` | regla → arnés | `Dictionary(Of String, String)` con los datos del resumen |
+
+En las reglas de higiene esto son unas quince líneas al principio y al final de
+`Main`; búsquelas por `modoLote` para ver el patrón.
 
 ### Higiene_Pieza
 
@@ -230,7 +278,8 @@ por tercera vez, ese algo va aquí.
 Convenciones que conviene mantener:
 
 - **Un archivo, sin dependencias.** Una herramienta debe funcionar copiada suelta
-  en una carpeta, sin nada más al lado.
+  en una carpeta, sin nada más al lado. La única excepción es `Revisar_Carpeta`,
+  que por definición orquesta a las demás.
 - **Nunca modificar ni guardar el trabajo del alumno.** Son comprobaciones de
   solo lectura. Si la regla abre archivos, los cierra sin guardar; vea
   `BuscarDocAbierto` para no tocar los que el usuario ya tenía abiertos.
@@ -256,6 +305,7 @@ InventorCheck/
 ├── .gitignore                 # deja fuera las entregas y los informes generados
 └── rules/
     ├── _Plantilla.iLogicVb    # punto de partida para una herramienta nueva
+    ├── Revisar_Carpeta.iLogicVb   # arnés: pasa las higienes sobre una carpeta
     ├── Higiene_Pieza.iLogicVb
     ├── Higiene_Dibujo.iLogicVb
     ├── Higiene_Ensamblaje.iLogicVb

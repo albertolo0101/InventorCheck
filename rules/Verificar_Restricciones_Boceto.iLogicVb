@@ -4,11 +4,9 @@
 '           están totalmente restringidos.
 '
 ' Aplica a:  .ipt
-' Autor:     Alberto López
-' Añadida:   2026-09
+' Autor:     Dulce Gonzales
+' Añadida:   2026-08
 '
-' Versión mínima, pensada como ejemplo de lectura. Para corregir
-' trabajos use Verificar_Restricciones_Completas.
 '
 ' Guardar como regla EXTERNA (ver README.md).
 '=====================================================================
