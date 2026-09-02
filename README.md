@@ -35,15 +35,46 @@ lotes.
 | **Descuidos** | Trabajo poco cuidado que rara vez invalida la entrega: bocetos vacíos, restricciones *Fijar*, material sin asignar, iProperties en blanco |
 | **Avisos** | Datos para mirar, no faltas: nombres por defecto, cotas de referencia, parámetros que parecen no usarse |
 
-> **Modo lote.** Las tres traen la opción `USAR_DOCUMENTO_ACTIVO`. En `True`
-> revisan el documento abierto; en `False` piden los archivos con un diálogo y
-> los abren de forma invisible, con lo que se corrige una carpeta entera de una
-> pasada. Los archivos se cierran **siempre sin guardar**, y los que ya estuvieran
-> abiertos se leen tal cual sin tocarlos.
+**Cómo se usan las tres.** Abra el documento del alumno y haga doble clic en la
+regla que le corresponda por tipo. Sale el informe en el navegador y un diálogo
+con el recuento. Para revisar varios archivos de golpe tiene dos vías: poner
+`USAR_DOCUMENTO_ACTIVO = False` en la regla, que entonces los pide con un
+diálogo, o —mejor— usar `Revisar_Carpeta`, que hace eso mismo sobre una carpeta
+entera y junta el resultado de los tres tipos en un solo informe.
+
+Los archivos se abren de forma invisible y se cierran **siempre sin guardar**, y
+los que usted ya tuviera abiertos se leen tal cual, sin tocarlos.
 
 ---
 
+## Empezar aquí
+
+Tres formas de usar esto, según lo que tenga delante.
+
+**Corregir una entrega que tiene abierta.** Abra el archivo y doble clic en la
+higiene de su tipo. Es lo más rápido cuando está mirando un trabajo concreto, con
+el alumno delante.
+
+**Corregir la entrega de toda la clase.** Doble clic en `Revisar_Carpeta`, elija
+la carpeta que contiene las entregas y confirme el recuento. Al terminar se abre
+un informe con el grupo entero ordenado de peor a mejor, y queda un CSV al lado
+para la hoja de notas. No hace falta tener nada abierto.
+
+**Cribar copias.** Doble clic en `Comparar_Documentos` y seleccione los archivos
+de la tanda. Da una tabla de parejas ordenada por sospecha. Es una herramienta
+aparte, y `Revisar_Carpeta` no la incluye: compara las entregas *entre sí* en vez
+de revisar cada una por separado.
+
+---
+
+## Las herramientas en detalle
+
 ### Revisar una carpeta entera
+
+**Cómo se usa.** No necesita ningún documento abierto. Doble clic en la regla →
+elija la carpeta → confirme el recuento que le muestra. Cuente del orden de unos
+segundos por archivo: una clase entera son varios minutos, y durante ese rato
+Inventor está ocupado y no conviene tocarlo.
 
 `Revisar_Carpeta` es el multiplicador: convierte cualquier herramienta de
 higiene en una corrección de clase entera. Pide una carpeta, la recorre (con
@@ -172,6 +203,11 @@ Criterios: `FIJADOS_ESPERADOS` (1 por defecto, `-1` para no comprobarlo) y
 
 ### Comparar_Documentos
 
+**Cómo se usa.** No necesita ningún documento abierto. Doble clic en la regla y
+seleccione los archivos de la tanda en el diálogo (Ctrl o Mayús para marcar
+varios). Con muchas entregas conviene ir por grupos: se comparan todas las
+parejas posibles, así que el trabajo crece con el cuadrado del número de archivos.
+
 Cribado de copias en una tanda de entregas. Se eligen dos o más archivos en el
 diálogo; cada uno se abre de forma invisible, se le toma la huella y se cierra
 sin guardar. Después puntúa **cada pareja** de 0 a 100 y escribe un informe HTML
@@ -203,8 +239,11 @@ informe lista además las huellas de boceto presentes en más de un documento.
 
 ### Verificar_Restricciones_Completas y Verificar_Restricciones_Boceto
 
-Respuesta rápida en un cuadro de diálogo, sin generar informe, cuando solo
-interesa saber si los bocetos están restringidos.
+**Cómo se usa.** Abra la pieza o el ensamblaje y doble clic en la regla. No
+generan informe ni archivo: contestan en un cuadro de diálogo y ya está.
+
+Respuesta rápida, sin informe, cuando solo interesa saber si los bocetos están
+restringidos.
 
 La versión **completa** cubre piezas y ensamblajes, bocetos 2D y 3D, omite los
 bocetos vacíos, dice por qué falla cada uno y ofrece **seleccionarlos en el
@@ -230,15 +269,51 @@ Una vez por equipo. Inventor las llama **reglas externas**.
    copia.
 5. Todos los `.iLogicVb` de esa carpeta aparecen ya en la pestaña.
 
-Para ejecutar una herramienta: abra la entrega y **haga doble clic en la regla**.
-`Comparar_Documentos` no necesita ningún documento abierto: pide ella misma los
-archivos, y las tres reglas de higiene tampoco si trabaja en modo lote.
-
 Actualice el repositorio de vez en cuando para recibir herramientas nuevas; no
 hay que reinstalar nada, el directorio ya está registrado.
 
 **Requisitos:** Autodesk Inventor 2020 o posterior (cualquier edición con
 iLogic, es decir, todas). Nada más.
+
+### Ejecutar una regla
+
+Doble clic sobre su nombre en la pestaña **Reglas externas**. Lo que necesita
+tener abierto depende de cuál sea:
+
+| Regla | ¿Documento abierto? |
+|---|---|
+| `Revisar_Carpeta` | No: pide la carpeta |
+| `Comparar_Documentos` | No: pide los archivos |
+| `Higiene_Pieza` · `Higiene_Dibujo` · `Higiene_Ensamblaje` | Sí, el documento a revisar — salvo con `USAR_DOCUMENTO_ACTIVO = False`, que entonces los pide |
+| `Verificar_Restricciones_Completas` · `Verificar_Restricciones_Boceto` | Sí |
+
+Si Inventor no deja lanzar una regla sin nada abierto, abra cualquier documento
+—una pieza en blanco vale— y vuelva a ejecutarla: ese documento no se toca.
+
+### Dónde salen los informes
+
+En la carpeta temporal de Windows (`%TEMP%`), con el nombre de la herramienta y
+la fecha y hora, y se abren solos en el navegador. Windows la vacía cada cierto
+tiempo: si quiere conservar un informe, guárdelo en otro sitio.
+`Revisar_Carpeta` admite `CARPETA_SALIDA` para escribir directamente donde usted
+diga, que es lo recomendable al corregir una clase entera.
+
+El CSV de `Revisar_Carpeta` sale en UTF-8 con BOM y separado por `;`, para que
+Excel en configuración regional española lo abra de doble clic con los acentos
+bien. Si su Excel está en inglés, cambie `SEPARADOR_CSV` a `","`.
+
+### Ajustar los criterios
+
+Cada regla lleva arriba un bloque `OPCIONES` con todo lo ajustable y comentado:
+unidades esperadas, norma, diedro, formatos admitidos, iProperties obligatorias,
+qué comprobaciones activar. Se edita con el bloc de notas o desde el editor de
+iLogic (clic derecho sobre la regla → *Editar*). **Guarde en UTF-8** para no
+estropear los acentos.
+
+Ojo con una cosa: si edita su copia del repositorio, el siguiente `git pull`
+puede dar conflicto. Dos salidas limpias — mantenga sus ajustes en una rama
+propia, o copie la regla con otro nombre (`Higiene_Dibujo_Practica3`) y deje
+intacta la del repositorio.
 
 ### Si algo no funciona
 
