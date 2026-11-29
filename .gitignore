@@ -13,8 +13,16 @@ OldVersions/
 *.dwl
 *.dwl2
 
+# ---- AutoCAD working files ------------------------------------------
+*.dxf
+*.sv$
+
 # ---- Generated reports ---------------------------------------------
 InventorCompare_*.html
+InventorComparar_*.html
+Comparar_Dibujos_*.html
+Comparar_Dibujos_*.csv
+cdib_cab_*
 reports/
 
 # ---- Editors / OS ---------------------------------------------------

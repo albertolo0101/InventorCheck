@@ -8,6 +8,9 @@ como *regla externa*, se ejecuta sobre la entrega de un alumno (o sobre una
 carpeta entera) y devuelve un informe. No hay complemento que instalar, nada que
 compilar y ninguna licencia adicional.
 
+Para dibujos hechos en **AutoCAD** hay además una herramienta en AutoLISP, en
+[`autocad/`](autocad/): vea [AutoCAD](#autocad).
+
 El repositorio está pensado para crecer: profesores y auxiliares añaden las
 comprobaciones que acaban haciendo a mano. Vea [Añadir una herramienta](#añadir-una-herramienta).
 
@@ -24,6 +27,7 @@ comprobaciones que acaban haciendo a mano. Vea [Añadir una herramienta](#añadi
 | [`Comparar_Documentos`](rules/Comparar_Documentos.iLogicVb) | `.ipt` `.iam` | ¿Qué entregas de esta tanda parecen copias entre sí? |
 | [`Verificar_Restricciones_Completas`](rules/Verificar_Restricciones_Completas.iLogicVb) | `.ipt` `.iam` | ¿Qué bocetos no están totalmente restringidos? (respuesta rápida, sin informe) |
 | [`Verificar_Restricciones_Boceto`](rules/Verificar_Restricciones_Boceto.iLogicVb) | `.ipt` | Lo mismo, versión mínima: buen punto de partida para escribir la suya |
+| [`Comparar_Dibujos`](autocad/Comparar_Dibujos.lsp) · *AutoCAD* | `.dwg` (en AutoCAD) | ¿Qué dibujos de esta tanda parecen copias entre sí? Vea [AutoCAD](#autocad). **Sin probar todavía** |
 
 Las tres reglas de **higiene** comparten el mismo funcionamiento: generan un
 informe HTML, clasifican cada hallazgo en tres niveles y pueden trabajar por
@@ -237,6 +241,84 @@ informe lista además las huellas de boceto presentes en más de un documento.
 > raras. Compruebe qué archivo de partida y qué plantilla repartió antes de
 > concluir nada.
 
+### AutoCAD
+
+La carpeta [`autocad/`](autocad/) lleva la misma criba de copias para
+dibujos hechos en **AutoCAD**, no en Inventor. No es iLogic sino AutoLISP:
+un archivo `.lsp` que se carga en AutoCAD.
+
+> **Estado: escrito, sin probar.** Se escribió sin AutoCAD delante. Antes de
+> usarlo para nada serio hay que pasar
+> [`autocad/PRUEBAS.md`](autocad/PRUEBAS.md), que fabrica a mano una tanda de
+> copias conocidas y anota qué indicio sobrevive a cada truco.
+
+| Archivo | Comando | Para qué |
+|---|---|---|
+| [`Comparar_Dibujos.lsp`](autocad/Comparar_Dibujos.lsp) | `COMPARARDIBUJOS` | Criba de copias en una carpeta de `.dwg`: informe HTML + CSV |
+| [`Diagnostico_Huella.lsp`](autocad/Diagnostico_Huella.lsp) | `DIAGHUELLA` · `DIAGHUELLAEXT` | Imprime lo que leería la huella del dibujo activo, y prueba las vías de lectura sobre otro dibujo. Lo primero que se corre en una instalación nueva |
+
+**Requisitos:** AutoCAD completo 2025, 2026 o 2027 en Windows, en cualquier
+idioma. No sirve en AutoCAD LT. `SDI` debe valer 0 (lo normal).
+
+**Cómo se usa.** `APPLOAD` → cargue `Comparar_Dibujos.lsp` (o añádalo al
+*Conjunto de inicio* para no repetirlo) → escriba `COMPARARDIBUJOS`. Le pide:
+
+1. si repartió un **archivo base** (el DWG de partida de la práctica): si
+   dice que sí, elíjalo, y todo lo que las entregas hereden de él —su GUID,
+   su fecha de creación, sus entidades, sus capas— deja de puntuar;
+2. **Carpeta** (con subcarpetas, normalmente una por alumno) o **Archivos**
+   sueltos, elegidos uno a uno;
+3. confirmación del número de dibujos y parejas.
+
+Cada dibujo se abre **en solo lectura**, se le toma la huella y se cierra
+**sin guardar**; los que ya tuviera abiertos se leen y se dejan abiertos.
+Durante la tanda verá pasar los dibujos por la pantalla: es normal, AutoCAD
+no abre documentos ocultos. Al terminar se abre el informe y queda un CSV al
+lado, en `%TEMP%` (o en `cdib:CARPETA_SALIDA`).
+
+Qué entra en la puntuación:
+
+| Indicio | Puntos | Notas |
+|---|---:|---|
+| Mismo **VERSIONGUID** | 100 | Cambia cada vez que se guarda con cambios: si coincide, es el mismo archivo copiado o renombrado |
+| Mismo **FINGERPRINTGUID** | 100 | Se graba al crear el dibujo y sobrevive a copiar, renombrar y Guardar como. El equivalente al ID interno de Inventor |
+| Misma **fecha de creación** (`TDCREATE`) | 55 | Mismo origen; una plantilla `.dwg` repartida también lo produce (indíquela como base) |
+| Entidades con el mismo **handle + tipo + medida** | hasta 70 | Proporcional a la fracción del dibujo más pequeño. Los handles se numeran en orden de creación y se pierden al copiar y pegar a un dibujo nuevo. Pesa 70 y no 100 porque dos dibujos de la misma plantilla `.dwt` arrancan del mismo número |
+| Misma **secuencia de tipos** en orden de creación | 15 | Mínimo 4 tramos: doce líneas seguidas las dibuja cualquiera |
+| **Medidas** coincidentes (longitudes, radios, cotas) | hasta 25 | Sin posición: aguanta mover y girar. Esperable si todos dibujan la misma pieza — débil por sí solo |
+| **Proporciones** coincidentes | hasta 15 | Las medidas entre su mediana: delata una copia **escalada**. Se toma el mayor de este y el anterior, no la suma |
+| **Capas, estilos y bloques** propios en común | hasta 12 | Sin los nombres por defecto ni los del archivo base |
+| Mismo Autor / Guardado por | 12 / 6 | «Guardado por» es la cuenta de Windows: en un aula con cuenta común no dice nada |
+| Mismo Título, Asunto, Palabras clave o Comentarios | 5 | |
+
+Las filas se colorean **rojo a partir de 80** y **ámbar a partir de 45**.
+Además, el informe lista los **GUID compartidos** por más de un dibujo y las
+**anomalías de cada dibujo solo**: sobre todo, mucho contenido con muy poco
+tiempo de edición (`TDINDWG`), que es lo que deja copiar y pegar en un dibujo
+nuevo —borra GUID y handles, pero no el reloj—, y la entrega del archivo base
+sin modificar.
+
+> **La puntuación es un motivo para mirar, nunca un veredicto.** Medidas y
+> proporciones idénticas son justo lo esperable cuando toda la clase dibuja la
+> misma pieza del mismo plano. Un GUID compartido puede venir de un archivo de
+> partida que usted repartió y olvidó indicar. Compruebe qué repartió antes de
+> concluir nada.
+
+**Ajustes.** Arriba del archivo, en el bloque `OPCIONES`: pesos, umbrales,
+decimales, archivo base, carpeta de salida, separador del CSV y la vía de
+lectura (`cdib:METODO`). Edite con el bloc de notas, guarde en UTF-8 y vuelva
+a cargar con `APPLOAD`.
+
+**Si algo no funciona.** Hay dos vías de lectura. La normal (`"ABRIR"`) abre
+cada dibujo en el editor; la alternativa (`"DBX"`) lee el contenido con
+ObjectDBX, sin abrir nada en pantalla, y las variables de cabecera (GUID,
+fechas, tiempo de edición) lanzando `accoreconsole.exe` por cada archivo. La
+cabecera de `Comparar_Dibujos.lsp` explica por qué hacen falta las dos. Si un
+archivo no se deja abrir, ese archivo pasa solo a la vía DBX, y el informe dice
+en la columna *Lectura* cómo se leyó cada uno. Si durante la tanda sale un
+diálogo (fuentes que faltan, `SECURELOAD` porque hay un `.lsp` en la carpeta
+del alumno), contéstelo y la tanda sigue; para no verlos, use la vía DBX.
+
 ### Verificar_Restricciones_Completas y Verificar_Restricciones_Boceto
 
 **Cómo se usa.** Abra la pieza o el ensamblaje y doble clic en la regla. No
@@ -378,15 +460,19 @@ Convenciones que conviene mantener:
 InventorCheck/
 ├── README.md
 ├── .gitignore                 # deja fuera las entregas y los informes generados
-└── rules/
-    ├── _Plantilla.iLogicVb    # punto de partida para una herramienta nueva
-    ├── Revisar_Carpeta.iLogicVb   # arnés: pasa las higienes sobre una carpeta
-    ├── Higiene_Pieza.iLogicVb
-    ├── Higiene_Dibujo.iLogicVb
-    ├── Higiene_Ensamblaje.iLogicVb
-    ├── Comparar_Documentos.iLogicVb
-    ├── Verificar_Restricciones_Completas.iLogicVb
-    └── Verificar_Restricciones_Boceto.iLogicVb
+├── rules/
+│   ├── _Plantilla.iLogicVb    # punto de partida para una herramienta nueva
+│   ├── Revisar_Carpeta.iLogicVb   # arnés: pasa las higienes sobre una carpeta
+│   ├── Higiene_Pieza.iLogicVb
+│   ├── Higiene_Dibujo.iLogicVb
+│   ├── Higiene_Ensamblaje.iLogicVb
+│   ├── Comparar_Documentos.iLogicVb
+│   ├── Verificar_Restricciones_Completas.iLogicVb
+│   └── Verificar_Restricciones_Boceto.iLogicVb
+└── autocad/                   # lo mismo para AutoCAD, en AutoLISP
+    ├── Comparar_Dibujos.lsp       # criba de copias entre .dwg
+    ├── Diagnostico_Huella.lsp     # lo primero que se corre en una instalación nueva
+    └── PRUEBAS.md                 # tanda de prueba a fabricar a mano
 ```
 
 Los archivos de alumno (`.ipt`, `.iam`, `.idw`…) y los informes generados están
